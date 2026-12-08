@@ -223,6 +223,8 @@ class TelegramBot:
             if msg_id:
                 self.edit_message(chat_id, msg_id, step_text)
 
+        created_repos: list[str] = []
+        vault_saved = False
         try:
             repo_1_name, repo_2_name = self._generate_unique_repo_pair(slug)
             repo_1_full = f"{self.owner}/{repo_1_name}"
@@ -247,13 +249,16 @@ class TelegramBot:
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
             self.vault.save_stream(stream_id, stream_doc)
+            vault_saved = True
 
             update_prog(
                 f"⏳ <b>جاري تجهيز البث</b> <code>{stream_id}</code>...\n"
                 f"2️⃣ إنشاء المستودعات العامة (Public) <code>{repo_1_name}</code> و <code>{repo_2_name}</code>..."
             )
             self.gh.create_repo(repo_1_name, f"Relay {stream_id} [Node A]", private=False)
+            created_repos.append(repo_1_full)
             self.gh.create_repo(repo_2_name, f"Relay {stream_id} [Node B]", private=False)
+            created_repos.append(repo_2_full)
 
             update_prog(
                 f"⏳ <b>جاري تجهيز البث</b> <code>{stream_id}</code>...\n"
@@ -311,7 +316,23 @@ class TelegramBot:
             else:
                 self.send_message(chat_id, done_text, self.main_menu_keyboard())
         except Exception as exc:
-            err_text = f"❌ <b>حدث خطأ أثناء إنشاء البث:</b>\n<code>{html.escape(str(exc))}</code>"
+            for r_full in created_repos:
+                try:
+                    self.gh.delete_repo(r_full)
+                    log(f"Rollback deleted partial repo: {r_full}")
+                except Exception as del_exc:
+                    log(f"Rollback failed deleting repo {r_full}: {del_exc}")
+            if vault_saved:
+                try:
+                    self.vault.delete_stream(stream_id)
+                    log(f"Rollback deleted partial stream vault doc: {stream_id}")
+                except Exception as del_exc:
+                    log(f"Rollback failed deleting stream {stream_id}: {del_exc}")
+
+            err_text = (
+                f"❌ <b>حدث خطأ أثناء إنشاء البث:</b>\n<code>{html.escape(str(exc))}</code>\n"
+                "🧹 تم تنظيف أي مستودعات جزئية تلقائياً."
+            )
             if msg_id:
                 self.edit_message(chat_id, msg_id, err_text, self.main_menu_keyboard())
             else:
