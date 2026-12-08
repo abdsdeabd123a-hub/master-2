@@ -35,6 +35,26 @@ class GitHubAutomation:
             }
         )
 
+    @staticmethod
+    def _raise_for_status(resp: requests.Response) -> None:
+        if resp.status_code < 400:
+            return
+        gh_msg = ""
+        try:
+            payload = resp.json()
+            if isinstance(payload, dict):
+                gh_msg = str(payload.get("message") or "").strip()
+                errs = payload.get("errors")
+                if errs:
+                    gh_msg = f"{gh_msg} | errors={errs}" if gh_msg else f"errors={errs}"
+        except Exception:
+            gh_msg = (resp.text or "").strip()[:300]
+        try:
+            resp.raise_for_status()
+        except requests.exceptions.HTTPError as exc:
+            detail = f"{exc} — GitHub: {gh_msg}" if gh_msg else str(exc)
+            raise requests.exceptions.HTTPError(detail, response=resp) from exc
+
     def _request(self, method: str, url: str, **kwargs) -> requests.Response:
         """Execute a GitHub API request with exponential backoff on transient errors."""
         last_exc: Optional[Exception] = None
@@ -59,7 +79,7 @@ class GitHubAutomation:
 
     def get_owner(self) -> str:
         resp = self._request("GET", "https://api.github.com/user", timeout=15)
-        resp.raise_for_status()
+        self._raise_for_status(resp)
         return resp.json()["login"]
 
     def repo_exists(self, full_name: str) -> bool:
@@ -83,9 +103,9 @@ class GitHubAutomation:
             full_name = f"{owner}/{name}"
             if self.repo_exists(full_name):
                 existing = self._request("GET", f"https://api.github.com/repos/{full_name}", timeout=15)
-                existing.raise_for_status()
+                self._raise_for_status(existing)
                 return existing.json()
-        resp.raise_for_status()
+        self._raise_for_status(resp)
         time.sleep(1.5)
         return resp.json()
 
@@ -96,7 +116,7 @@ class GitHubAutomation:
         resp = self._request("DELETE", f"https://api.github.com/repos/{full_name}", timeout=20)
         if resp.status_code == 404:
             return False
-        resp.raise_for_status()
+        self._raise_for_status(resp)
         return True
 
     def set_repo_secret(self, full_name: str, secret_name: str, secret_value: str) -> None:
@@ -105,7 +125,7 @@ class GitHubAutomation:
             f"https://api.github.com/repos/{full_name}/actions/secrets/public-key",
             timeout=15,
         )
-        pk_resp.raise_for_status()
+        self._raise_for_status(pk_resp)
         pk_data = pk_resp.json()
         encrypted = _encrypt_secret(pk_data["key"], secret_value)
         put_resp = self._request(
@@ -117,7 +137,7 @@ class GitHubAutomation:
             },
             timeout=15,
         )
-        put_resp.raise_for_status()
+        self._raise_for_status(put_resp)
 
     def enable_actions_permissions(self, full_name: str) -> None:
         resp = self._request(
@@ -127,7 +147,7 @@ class GitHubAutomation:
             timeout=15,
         )
         if resp.status_code not in (200, 204):
-            resp.raise_for_status()
+            self._raise_for_status(resp)
 
     def upload_file(self, full_name: str, repo_path: str, content_bytes: bytes, message: str) -> None:
         url = f"https://api.github.com/repos/{full_name}/contents/{repo_path.lstrip('/')}"
@@ -147,8 +167,26 @@ class GitHubAutomation:
             if resp.status_code in (409, 422) and attempt < 2:
                 time.sleep(1.5)
                 continue
-            resp.raise_for_status()
+            self._raise_for_status(resp)
             return
+
+    def delete_file(self, full_name: str, repo_path: str, message: str) -> bool:
+        url = f"https://api.github.com/repos/{full_name}/contents/{repo_path.lstrip('/')}"
+        for attempt in range(3):
+            chk = self._request("GET", url, timeout=15)
+            if chk.status_code == 404:
+                return False
+            self._raise_for_status(chk)
+            sha = chk.json().get("sha")
+            resp = self._request("DELETE", url, json={"message": message, "sha": sha}, timeout=20)
+            if resp.status_code in (409, 422) and attempt < 2:
+                time.sleep(1.5)
+                continue
+            if resp.status_code == 404:
+                return False
+            self._raise_for_status(resp)
+            return True
+        return False
 
     def upload_template_directory(
         self,
@@ -184,14 +222,19 @@ class GitHubAutomation:
         if inputs:
             body["inputs"] = inputs
         resp = self._request("POST", url, json=body, timeout=15)
-        resp.raise_for_status()
+        self._raise_for_status(resp)
 
-    def cancel_active_runs(self, full_name: str) -> int:
+    def cancel_active_runs(self, full_name: str, workflow_file: Optional[str] = None) -> int:
         cancelled = 0
+        base = (
+            f"https://api.github.com/repos/{full_name}/actions/workflows/{workflow_file}/runs"
+            if workflow_file
+            else f"https://api.github.com/repos/{full_name}/actions/runs"
+        )
         for status in ("in_progress", "queued"):
             resp = self._request(
                 "GET",
-                f"https://api.github.com/repos/{full_name}/actions/runs",
+                base,
                 params={"status": status, "per_page": 20},
                 timeout=15,
             )
@@ -208,11 +251,16 @@ class GitHubAutomation:
                     cancelled += 1
         return cancelled
 
-    def get_active_run(self, full_name: str) -> Optional[dict]:
+    def get_active_run(self, full_name: str, workflow_file: Optional[str] = None) -> Optional[dict]:
+        base = (
+            f"https://api.github.com/repos/{full_name}/actions/workflows/{workflow_file}/runs"
+            if workflow_file
+            else f"https://api.github.com/repos/{full_name}/actions/runs"
+        )
         for status in ("in_progress", "queued"):
             resp = self._request(
                 "GET",
-                f"https://api.github.com/repos/{full_name}/actions/runs",
+                base,
                 params={"status": status, "per_page": 1},
                 timeout=15,
             )
