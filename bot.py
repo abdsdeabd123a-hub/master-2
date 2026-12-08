@@ -500,7 +500,7 @@ jobs:
         self.gh.trigger_workflow_dispatch(master_1, wf_file, "main", {"receive": "false"})
         return master_1, master_2, wf_file
 
-PORTRAIT_POOL_MAX = 15
+    PORTRAIT_POOL_MAX = 15
 
     def _get_portrait_pools(self) -> tuple[dict[str, dict], dict[str, list[dict]]]:
         all_docs = self.vault.list_streams()
