@@ -201,6 +201,305 @@ class TelegramBot:
         raise RuntimeError("Could not generate unique repository names after 10 attempts")
 
     # ---------------- Provisioning & Management ----------------
+    @staticmethod
+    def _build_master_relay_workflow(
+        stream_id: str,
+        orientation: str,
+        ts_node_base: str,
+        cron_expr: str,
+    ) -> str:
+        tpl_dir = f"templates/{orientation}"
+        wf_file = f"relay-{stream_id}.yml"
+        return f"""name: relay-{stream_id}
+
+on:
+  workflow_dispatch:
+    inputs:
+      receive:
+        description: "استلام البث في وضع Pre-warm من المستودع الشريك"
+        required: false
+        default: "false"
+  schedule:
+    - cron: '{cron_expr}'
+
+env:
+  STREAM_ID: "{stream_id}"
+  WORKFLOW_FILE: "{wf_file}"
+  TPL_DIR: "{tpl_dir}"
+  TS_NODE_BASE: "{ts_node_base}"
+  HANDOFF_MIN: "340"
+  LAST_MIN: "356"
+  READY_WAIT_SEC: "120"
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: تحميل بيانات الزوج الحصرية من relay-vault في الذاكرة
+        id: meta
+        env:
+          GH_PAT: ${{{{ secrets.GH_PAT }}}}
+          VAULT_REPO: ${{{{ secrets.VAULT_REPO }}}}
+        run: |
+          TS_HOST="${{TS_NODE_BASE}}-${{RANDOM}}"
+          echo "TS_HOST=$TS_HOST" >> "$GITHUB_ENV"
+
+          B64=$(curl -sf --retry 3 --retry-delay 2 \\
+            -H "Authorization: Bearer $GH_PAT" \\
+            -H "Accept: application/vnd.github+json" \\
+            "https://api.github.com/repos/$VAULT_REPO/contents/streams/$STREAM_ID.json" | jq -r '.content')
+          CFG=$(echo "$B64" | tr -d '\\n' | base64 -d)
+
+          R1=$(echo "$CFG" | jq -r '.repo_1')
+          R2=$(echo "$CFG" | jq -r '.repo_2')
+          PORT=$(echo "$CFG" | jq -r '.handoff_port')
+          SECRET=$(echo "$CFG" | jq -r '.handoff_secret')
+          if [ -n "$SECRET" ]; then
+            echo "::add-mask::$SECRET"
+          fi
+
+          if [ "$GITHUB_REPOSITORY" = "$R1" ]; then
+            PEER_REPO="$R2"
+          elif [ "$GITHUB_REPOSITORY" = "$R2" ]; then
+            PEER_REPO="$R1"
+          else
+            echo "خطأ عزل: هذا المستودع لا ينتمي إلى الزوج $STREAM_ID"
+            exit 1
+          fi
+
+          echo "PEER_REPO=$PEER_REPO" >> "$GITHUB_ENV"
+          echo "HANDOFF_PORT=$PORT" >> "$GITHUB_ENV"
+          echo "HANDOFF_SECRET=$SECRET" >> "$GITHUB_ENV"
+
+      - name: حارس منع تكرار التشغيل لهذا البث فقط
+        id: guard
+        if: github.event_name == 'schedule'
+        env:
+          GH_PAT: ${{{{ secrets.GH_PAT }}}}
+          GHT: ${{{{ github.token }}}}
+        run: |
+          count() {{
+            local tok="$1" repo="$2" status="$3" out
+            out=$(curl -sf --retry 3 --retry-delay 2 \\
+              -H "Authorization: Bearer $tok" \\
+              -H "Accept: application/vnd.github+json" \\
+              "https://api.github.com/repos/$repo/actions/workflows/$WORKFLOW_FILE/runs?status=$status&per_page=1" | jq -r '.total_count // "ERR"' 2>/dev/null) || out="ERR"
+            echo "$out"
+          }}
+          me_prog=$(count "$GHT" "${{{{ github.repository }}}}" in_progress)
+          me_q=$(count "$GHT" "${{{{ github.repository }}}}" queued)
+          peer_prog=$(count "$GH_PAT" "$PEER_REPO" in_progress)
+          peer_q=$(count "$GH_PAT" "$PEER_REPO" queued)
+          echo "me=($me_prog,$me_q) peer=($peer_prog,$peer_q)"
+          if [ "$me_prog" = "ERR" ] || [ "$me_q" = "ERR" ] || [ "$peer_prog" = "ERR" ] || [ "$peer_q" = "ERR" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ $(( me_prog + me_q )) -gt 1 ] || [ $(( peer_prog + peer_q )) -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "نسخة أخرى نشطة حالياً، سيتم الخروج."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
+
+      - name: تسجيل وقت البداية
+        if: steps.guard.outputs.skip != 'true'
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: تثبيت المتطلبات
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq jq ffmpeg mbuffer python3-venv > /dev/null
+          python3 -m venv "$HOME/.venv"
+          "$HOME/.venv/bin/pip" install --no-cache-dir --upgrade pip -q
+          "$HOME/.venv/bin/pip" install --no-cache-dir -r "$TPL_DIR/requirements.txt"
+          echo "$HOME/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Connect Tailscale
+        if: steps.guard.outputs.skip != 'true'
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{{{ secrets.TS_OAUTH_CLIENT_ID }}}}
+          oauth-secret: ${{{{ secrets.TS_OAUTH_SECRET }}}}
+          tags: tag:ci
+          args: --hostname=${{{{ env.TS_HOST }}}} --accept-dns=false
+
+      - name: الحصول على عنوان Tailscale
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          TS_IP=$(tailscale ip -4 2>/dev/null | head -n 1 || sudo tailscale ip -4 | head -n 1)
+          if [ -z "$TS_IP" ]; then
+            echo "تعذر الحصول على Tailscale IPv4"
+            exit 1
+          fi
+          echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
+
+      - name: فحص ملفات بايثون (py_compile)
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          cd "$TPL_DIR"
+          python3 -m py_compile *.py
+
+      - name: تشغيل محرك البث ثم تسجيل العنوان بعد الجاهزية
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          GH_PAT: ${{{{ secrets.GH_PAT }}}}
+          VAULT_REPO: ${{{{ secrets.VAULT_REPO }}}}
+          MAX_RUNTIME_MIN: ${{{{ env.HANDOFF_MIN }}}}
+        run: |
+          cd "$TPL_DIR"
+          rm -f /tmp/standby_mode
+          if [ "${{{{ github.event.inputs.receive }}}}" = "true" ]; then
+            echo "1" > /tmp/standby_mode
+          fi
+          chmod +x start.sh
+          setsid nohup bash start.sh > relay.log 2>&1 &
+
+          ok=0
+          for i in $(seq 1 $(( READY_WAIT_SEC / 2 ))); do
+            if curl -sf --max-time 2 \\
+              -H "X-Stream-Id: $STREAM_ID" \\
+              -H "X-Peer-Repo: $GITHUB_REPOSITORY" \\
+              -H "X-Handoff-Secret: $HANDOFF_SECRET" \\
+              "http://$TS_IP:$HANDOFF_PORT/ready" > /dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ok" != "1" ]; then
+            cat relay.log || true
+            exit 1
+          fi
+          python3 vault_client.py --register
+          echo "✅ محرك البث جاهز ومسجّل على $TS_IP:$HANDOFF_PORT."
+
+      - name: التبديل التلقائي بعد 340 دقيقة عبر Tailscale (1-to-1)
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          GH_PAT: ${{{{ secrets.GH_PAT }}}}
+          VAULT_REPO: ${{{{ secrets.VAULT_REPO }}}}
+        run: |
+          cd "$TPL_DIR"
+          elapsed() {{ echo $(( $(date +%s) - JOB_START )); }}
+
+          peer_runs() {{
+            for s in in_progress queued; do
+              curl -sf --max-time 10 -H "Authorization: Bearer $GH_PAT" -H "Accept: application/vnd.github+json" \\
+                "https://api.github.com/repos/$PEER_REPO/actions/workflows/$WORKFLOW_FILE/runs?status=$s&per_page=1" | jq '.total_count // 0' 2>/dev/null || echo 0
+            done | awk '{{n+=$1}} END{{print n+0}}'
+          }}
+
+          dispatch_peer() {{
+            curl -s -o /dev/null -w "%{{http_code}}" -X POST \\
+              -H "Authorization: Bearer $GH_PAT" \\
+              -H "Accept: application/vnd.github+json" \\
+              "https://api.github.com/repos/$PEER_REPO/actions/workflows/$WORKFLOW_FILE/dispatches" \\
+              -d '{{"ref":"main","inputs":{{"receive":"true"}}}}'
+          }}
+
+          get_peer_ip() {{
+            python3 vault_client.py --peer-info | jq -r '.peer_ip // empty'
+          }}
+
+          wait_sec=$(( HANDOFF_MIN*60 - $(elapsed) ))
+          [ "$wait_sec" -gt 0 ] && sleep "$wait_sec"
+
+          READY=0; LAST_DISPATCH=-9999; PEER_IP=""; PEER_CLEARED=0
+          while [ "$(elapsed)" -lt $(( LAST_MIN*60 )) ]; do
+            if [ "$PEER_CLEARED" -eq 0 ]; then
+              python3 vault_client.py --prepare-handoff > /dev/null
+              PEER_CLEARED=1
+            fi
+            if [ $(( $(elapsed) - LAST_DISPATCH )) -ge 180 ] && [ "$(peer_runs)" -eq 0 ]; then
+              echo "Dispatching $PEER_REPO ($WORKFLOW_FILE) -> $(dispatch_peer)"
+              LAST_DISPATCH=$(elapsed)
+            fi
+            PEER_IP=$(get_peer_ip)
+            if [ -n "$PEER_IP" ] && curl -sf --max-time 5 \\
+              -H "X-Stream-Id: $STREAM_ID" \\
+              -H "X-Peer-Repo: $GITHUB_REPOSITORY" \\
+              -H "X-Handoff-Secret: $HANDOFF_SECRET" \\
+              "http://$PEER_IP:$HANDOFF_PORT/ready" > /dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 10
+          done
+
+          if [ "$READY" = "1" ]; then
+            echo "⚡ إيقاف البث المحلي وتفعيل الشريك $PEER_REPO ($PEER_IP:$HANDOFF_PORT)..."
+            curl -sf --max-time 3 -X POST \\
+              -H "X-Stream-Id: $STREAM_ID" \\
+              -H "X-Peer-Repo: $GITHUB_REPOSITORY" \\
+              -H "X-Handoff-Secret: $HANDOFF_SECRET" \\
+              "http://$TS_IP:$HANDOFF_PORT/quiesce" > /dev/null 2>&1 || true
+            pkill -KILL -x ffmpeg || true
+            pkill -KILL -x mbuffer || true
+            for attempt in 1 2 3 4 5; do
+              if curl -sf --max-time 5 -X POST \\
+                -H "X-Stream-Id: $STREAM_ID" \\
+                -H "X-Peer-Repo: $GITHUB_REPOSITORY" \\
+                -H "X-Handoff-Secret: $HANDOFF_SECRET" \\
+                "http://$PEER_IP:$HANDOFF_PORT/activate" > /dev/null 2>&1; then
+                echo "✅ تم التبديل إلى $PEER_REPO بنجاح!"
+                break
+              fi
+              sleep 0.5
+            done
+          else
+            echo "⚠️ لم يستجب $PEER_REPO، استمرار حتى الحد الأقصى."
+          fi
+"""
+
+    def _deploy_master_hosted_stream(
+        self,
+        stream_id: str,
+        slug: str,
+        username: str,
+        stream_key: str,
+        rtmp_url: str,
+        orientation: str,
+        handoff_secret: str,
+        handoff_port: int,
+    ) -> tuple[str, str, str]:
+        master_1 = str(self.settings.get("master_1_repo") or f"{self.owner}/master-1").strip()
+        master_2 = str(self.settings.get("master_2_repo") or f"{self.owner}/master-2").strip()
+        wf_file = f"relay-{stream_id}.yml"
+        wf_path = f".github/workflows/{wf_file}"
+
+        stream_doc = {
+            "stream_id": stream_id,
+            "stream_slug": slug,
+            "tiktok_username": username,
+            "youtube_stream_key": stream_key,
+            "rtmp_url": rtmp_url,
+            "orientation": orientation,
+            "repo_1": master_1,
+            "repo_2": master_2,
+            "hosted_on_masters": True,
+            "workflow_file": wf_file,
+            "handoff_secret": handoff_secret,
+            "handoff_port": handoff_port,
+            "node_1_ip": "",
+            "node_1_host": "",
+            "node_2_ip": "",
+            "node_2_host": "",
+            "status": "active",
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        self.vault.save_stream(stream_id, stream_doc)
+
+        wf_a = self._build_master_relay_workflow(stream_id, orientation, f"rl-{stream_id}-a", "10,30,50 * * * *")
+        wf_b = self._build_master_relay_workflow(stream_id, orientation, f"rl-{stream_id}-b", "0,20,40 * * * *")
+        self.gh.upload_file(master_1, wf_path, wf_a.encode("utf-8"), f"Add isolated workflow {wf_file} [skip ci]")
+        self.gh.upload_file(master_2, wf_path, wf_b.encode("utf-8"), f"Add isolated workflow {wf_file} [skip ci]")
+        self.gh.trigger_workflow_dispatch(master_1, wf_file, "main", {"receive": "false"})
+        return master_1, master_2, wf_file
+
     def provision_new_stream(self, chat_id: int, draft: dict) -> None:
         slug = draft["stream_slug"]
         username = draft["tiktok_username"]
@@ -255,10 +554,47 @@ class TelegramBot:
                 f"⏳ <b>جاري تجهيز البث</b> <code>{stream_id}</code>...\n"
                 f"2️⃣ إنشاء المستودعات العامة (Public) <code>{repo_1_name}</code> و <code>{repo_2_name}</code>..."
             )
-            self.gh.create_repo(repo_1_name, f"Relay {stream_id} [Node A]", private=False)
-            created_repos.append(repo_1_full)
-            self.gh.create_repo(repo_2_name, f"Relay {stream_id} [Node B]", private=False)
-            created_repos.append(repo_2_full)
+            try:
+                self.gh.create_repo(repo_1_name, f"Relay {stream_id} [Node A]", private=False)
+                created_repos.append(repo_1_full)
+                self.gh.create_repo(repo_2_name, f"Relay {stream_id} [Node B]", private=False)
+                created_repos.append(repo_2_full)
+            except requests.exceptions.HTTPError as http_exc:
+                if http_exc.response is not None and http_exc.response.status_code == 403:
+                    for r_full in created_repos:
+                        try:
+                            self.gh.delete_repo(r_full)
+                            log(f"Rollback deleted partial repo before fallback: {r_full}")
+                        except Exception as del_exc:
+                            log(f"Rollback failed deleting repo {r_full}: {del_exc}")
+                    created_repos.clear()
+
+                    update_prog(
+                        f"⚠️ رفض GitHub إنشاء مستودعات جديدة (403 Forbidden).\n"
+                        f"🔄 جاري التبديل تلقائياً للتشغيل المعزول على <code>master-1</code> و <code>master-2</code>..."
+                    )
+                    m1, m2, wf_file = self._deploy_master_hosted_stream(
+                        stream_id, slug, username, stream_key, rtmp_url, orientation, handoff_secret, handoff_port
+                    )
+                    orient_ar = "📱 طولي (Portrait)" if orientation == "portrait" else "🖥️ عرضي (Landscape 16:9)"
+                    done_text = (
+                        f"✅ <b>تم إنشاء وتشغيل البث المعزول بنجاح (وضع الماستر البديل)!</b>\n\n"
+                        f"• <b>المعرّف:</b> <code>{stream_id}</code>\n"
+                        f"• <b>الاسم:</b> <code>{slug}</code>\n"
+                        f"• <b>تيك توك:</b> <code>@{html.escape(username)}</code>\n"
+                        f"• <b>الوضع:</b> {orient_ar}\n"
+                        f"• <b>بورت الربط:</b> <code>{handoff_port}</code>\n"
+                        f"• <b>الـ Workflow:</b> <code>{wf_file}</code>\n"
+                        f"• <b>Node A:</b> <code>{m1}</code> (<code>rl-{stream_id}-a</code>)\n"
+                        f"• <b>Node B:</b> <code>{m2}</code> (<code>rl-{stream_id}-b</code>)\n"
+                        f"• <b>الحالة:</b> 🟢 نشط (تم تشغيل <code>{wf_file}</code> على <code>master-1</code>)"
+                    )
+                    if msg_id:
+                        self.edit_message(chat_id, msg_id, done_text, self.main_menu_keyboard())
+                    else:
+                        self.send_message(chat_id, done_text, self.main_menu_keyboard())
+                    return
+                raise
 
             update_prog(
                 f"⏳ <b>جاري تجهيز البث</b> <code>{stream_id}</code>...\n"
@@ -355,15 +691,23 @@ class TelegramBot:
 
         repo_1_full = stream["repo_1"]
         repo_2_full = stream["repo_2"]
-        tpl_dir = os.path.join(TEMPLATES_DIR, new_orient)
+        wf_file = stream.get("workflow_file") or "relay.yml"
 
-        self.gh.cancel_active_runs(repo_1_full)
-        self.gh.cancel_active_runs(repo_2_full)
+        self.gh.cancel_active_runs(repo_1_full, workflow_file=wf_file)
+        self.gh.cancel_active_runs(repo_2_full, workflow_file=wf_file)
 
-        self.gh.upload_template_directory(repo_1_full, tpl_dir, {"{{CRON_EXPR}}": "10,30,50 * * * *"})
-        self.gh.upload_template_directory(repo_2_full, tpl_dir, {"{{CRON_EXPR}}": "0,20,40 * * * *"})
+        if stream.get("hosted_on_masters"):
+            wf_path = f".github/workflows/{wf_file}"
+            wf_a = self._build_master_relay_workflow(stream_id, new_orient, f"rl-{stream_id}-a", "10,30,50 * * * *")
+            wf_b = self._build_master_relay_workflow(stream_id, new_orient, f"rl-{stream_id}-b", "0,20,40 * * * *")
+            self.gh.upload_file(repo_1_full, wf_path, wf_a.encode("utf-8"), f"Switch {wf_file} to {new_orient} [skip ci]")
+            self.gh.upload_file(repo_2_full, wf_path, wf_b.encode("utf-8"), f"Switch {wf_file} to {new_orient} [skip ci]")
+        else:
+            tpl_dir = os.path.join(TEMPLATES_DIR, new_orient)
+            self.gh.upload_template_directory(repo_1_full, tpl_dir, {"{{CRON_EXPR}}": "10,30,50 * * * *"})
+            self.gh.upload_template_directory(repo_2_full, tpl_dir, {"{{CRON_EXPR}}": "0,20,40 * * * *"})
         if stream.get("status") == "active":
-            self.gh.trigger_workflow_dispatch(repo_1_full, "relay.yml", "main", {"receive": "false"})
+            self.gh.trigger_workflow_dispatch(repo_1_full, wf_file, "main", {"receive": "false"})
 
         self.show_stream_detail(chat_id, message_id, stream_id)
 
@@ -436,8 +780,9 @@ class TelegramBot:
         ]
         for s in streams:
             sid = s.get("stream_id") or s["stream_slug"]
-            r1 = self.gh.get_active_run(s["repo_1"])
-            r2 = self.gh.get_active_run(s["repo_2"])
+            wf_file = s.get("workflow_file") or "relay.yml"
+            r1 = self.gh.get_active_run(s["repo_1"], workflow_file=wf_file)
+            r2 = self.gh.get_active_run(s["repo_2"], workflow_file=wf_file)
             run_txt = "⚪ متوقف"
             if r1:
                 run_txt = f"🟢 {s['repo_1'].split('/')[-1]} ({r1['status']})"
@@ -569,18 +914,19 @@ class TelegramBot:
                 self.edit_message(chat_id, msg_id, "❌ البث غير موجود.", self.main_menu_keyboard())
                 return
 
+            wf_file = s.get("workflow_file") or "relay.yml"
             if action == "start":
                 s["status"] = "active"
                 self.vault.save_stream(slug, s)
-                self.gh.cancel_active_runs(s["repo_1"])
-                self.gh.cancel_active_runs(s["repo_2"])
-                self.gh.trigger_workflow_dispatch(s["repo_1"], "relay.yml", "main", {"receive": "false"})
+                self.gh.cancel_active_runs(s["repo_1"], workflow_file=wf_file)
+                self.gh.cancel_active_runs(s["repo_2"], workflow_file=wf_file)
+                self.gh.trigger_workflow_dispatch(s["repo_1"], wf_file, "main", {"receive": "false"})
                 self.show_stream_detail(chat_id, msg_id, slug)
             elif action == "pause":
                 s["status"] = "paused"
                 self.vault.save_stream(slug, s)
-                self.gh.cancel_active_runs(s["repo_1"])
-                self.gh.cancel_active_runs(s["repo_2"])
+                self.gh.cancel_active_runs(s["repo_1"], workflow_file=wf_file)
+                self.gh.cancel_active_runs(s["repo_2"], workflow_file=wf_file)
                 self.show_stream_detail(chat_id, msg_id, slug)
             elif action == "orient":
                 threading.Thread(
@@ -597,11 +943,15 @@ class TelegramBot:
                     [[{"text": "❌ إلغاء", "callback_data": f"strm:{slug}"}]],
                 )
             elif action == "delask":
+                target_desc = (
+                    f"سيتم حذف ملفات الـ Workflow <code>{wf_file}</code> من <code>{s['repo_1']}</code> و <code>{s['repo_2']}</code> وملف الإعدادات."
+                    if s.get("hosted_on_masters")
+                    else f"سيتم حذف الريبوهين <code>{s['repo_1']}</code> و <code>{s['repo_2']}</code> وملف الإعدادات."
+                )
                 self.edit_message(
                     chat_id,
                     msg_id,
-                    f"⚠️ <b>هل أنت متأكد من حذف البث</b> <code>{slug}</code> <b>نهائياً؟</b>\n"
-                    f"سيتم حذف الريبوهين <code>{s['repo_1']}</code> و <code>{s['repo_2']}</code> وملف الإعدادات.",
+                    f"⚠️ <b>هل أنت متأكد من حذف البث</b> <code>{slug}</code> <b>نهائياً؟</b>\n{target_desc}",
                     [
                         [{"text": "🗑️ نعم، احذف نهائياً", "callback_data": f"act:delconfirm:{slug}"}],
                         [{"text": "🔙 تراجع", "callback_data": f"strm:{slug}"}],
@@ -611,17 +961,30 @@ class TelegramBot:
                 self.edit_message(
                     chat_id,
                     msg_id,
-                    f"🗑️ جاري إلغاء التشغيلات وحذف الريبوهين <code>{s['repo_1']}</code> و <code>{s['repo_2']}</code>...",
+                    f"🗑️ جاري إلغاء التشغيلات وحذف البث <code>{slug}</code>...",
                 )
-                self.gh.cancel_active_runs(s["repo_1"])
-                self.gh.cancel_active_runs(s["repo_2"])
-                self.gh.delete_repo(s["repo_1"])
-                self.gh.delete_repo(s["repo_2"])
+                self.gh.cancel_active_runs(s["repo_1"], workflow_file=wf_file)
+                self.gh.cancel_active_runs(s["repo_2"], workflow_file=wf_file)
+                if s.get("hosted_on_masters"):
+                    wf_path = f".github/workflows/{wf_file}"
+                    self.gh.delete_file(s["repo_1"], wf_path, f"Delete {wf_file} [skip ci]")
+                    self.gh.delete_file(s["repo_2"], wf_path, f"Delete {wf_file} [skip ci]")
+                    done_del = (
+                        f"✅ تم حذف البث <code>{slug}</code> وملفي <code>{wf_file}</code> من "
+                        f"<code>{s['repo_1']}</code> و <code>{s['repo_2']}</code> وملف الإعدادات نهائياً."
+                    )
+                else:
+                    self.gh.delete_repo(s["repo_1"])
+                    self.gh.delete_repo(s["repo_2"])
+                    done_del = (
+                        f"✅ تم حذف البث <code>{slug}</code> ومستودعيه <code>{s['repo_1']}</code> و "
+                        f"<code>{s['repo_2']}</code> وملف الإعدادات نهائياً."
+                    )
                 self.vault.delete_stream(slug)
                 self.edit_message(
                     chat_id,
                     msg_id,
-                    f"✅ تم حذف البث <code>{slug}</code> ومستودعيه <code>{s['repo_1']}</code> و <code>{s['repo_2']}</code> وملف الإعدادات نهائياً.",
+                    done_del,
                     self.main_menu_keyboard(),
                 )
 
