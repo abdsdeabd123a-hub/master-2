@@ -39,6 +39,8 @@ if not os.path.isdir(TEMPLATES_DIR):
     TEMPLATES_DIR = os.path.join(os.path.dirname(BASE_DIR), "templates")
 
 
+PORTRAIT_POOL_MAX = 15
+
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] [{MY_NAME}-bot] {msg}", flush=True)
 
