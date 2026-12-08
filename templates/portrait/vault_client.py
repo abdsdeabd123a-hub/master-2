@@ -168,6 +168,33 @@ class VaultStreamClient:
         handoff_secret = str(cfg.get("handoff_secret") or "")
         return peer_repo, peer_ip, handoff_port, handoff_secret
 
+    def list_pool_streams(self, pool_id: str, timeout: float = 15.0) -> list[dict]:
+        """List all stream configs in relay-vault/streams/ assigned to pool_id."""
+        url = f"https://api.github.com/repos/{self.vault_repo}/contents/streams"
+        resp = self._session.get(url, timeout=timeout)
+        if resp.status_code == 404:
+            return []
+        resp.raise_for_status()
+        entries = resp.json()
+        if not isinstance(entries, list):
+            return []
+        result: list[dict] = []
+        for item in entries:
+            name = item.get("name", "")
+            if not name.endswith(".json") or name == f"{pool_id}.json":
+                continue
+            r = self._session.get(f"{url}/{name}", timeout=timeout)
+            if r.status_code != 200:
+                continue
+            try:
+                raw = base64.b64decode(r.json().get("content", "")).decode("utf-8")
+                data = json.loads(raw)
+                if not data.get("is_pool") and data.get("pool_id") == pool_id:
+                    result.append(data)
+            except Exception:
+                continue
+        return result
+
 
 def _cli() -> None:
     if len(sys.argv) < 2:
