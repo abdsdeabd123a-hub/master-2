@@ -105,17 +105,17 @@ def launch_tiktok_relay(cfg: dict, remaining_min: float) -> subprocess.Popen:
         "--tiktok-username", cfg["tiktok_username"],
         "--stream-key", cfg["youtube_stream_key"],
         "--rtmp-url", cfg.get("rtmp_url") or "rtmp://a.rtmp.youtube.com/live2",
-        "--profile", "1440p60",
-        "--bitrate-k", "9500",
+        "--profile", "1080p60",
+        "--bitrate-k", "6500",
         "--intermediate", "1600x900",
-        "--preset", "superfast",
+        "--preset", "veryfast",
         "--tune", "zerolatency",
         "--scale-flags", "lanczos",
         "--no-adaptive",
         "--offline-exit-min", "0.5",
         "--max-runtime-min", str(max(5.0, remaining_min)),
     ]
-    log(f"Starting tiktok_relay.py for @{cfg['tiktok_username']} (2560x1440@60, 9500k/11000k, superfast, zerolatency, lanczos)")
+    log(f"Starting tiktok_relay.py for @{cfg['tiktok_username']} (1920x1080@60, 6500k/7500k, veryfast, zerolatency, lanczos)")
     return subprocess.Popen(cmd, start_new_session=True)
 
 
