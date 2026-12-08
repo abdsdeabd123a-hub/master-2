@@ -500,6 +500,191 @@ jobs:
         self.gh.trigger_workflow_dispatch(master_1, wf_file, "main", {"receive": "false"})
         return master_1, master_2, wf_file
 
+PORTRAIT_POOL_MAX = 15
+
+    def _get_portrait_pools(self) -> tuple[dict[str, dict], dict[str, list[dict]]]:
+        all_docs = self.vault.list_streams()
+        pools: dict[str, dict] = {}
+        pool_streams: dict[str, list[dict]] = {}
+        for d in all_docs:
+            if d.get("is_pool"):
+                pid = str(d.get("pool_id") or d.get("stream_id") or "").strip()
+                if pid:
+                    pools[pid] = d
+                    pool_streams.setdefault(pid, [])
+            elif d.get("orientation") == "portrait" and d.get("pool_id"):
+                pid = str(d["pool_id"]).strip()
+                pool_streams.setdefault(pid, []).append(d)
+        return pools, pool_streams
+
+    def _provision_portrait_pooled_stream(
+        self,
+        chat_id: int,
+        msg_id: Optional[int],
+        update_prog,
+        stream_id: str,
+        slug: str,
+        username: str,
+        stream_key: str,
+        rtmp_url: str,
+        handoff_secret: str,
+        handoff_port: int,
+    ) -> None:
+        pools, pool_streams = self._get_portrait_pools()
+        target_pool_id: Optional[str] = None
+        for pid in sorted(pools.keys()):
+            if len(pool_streams.get(pid, [])) < PORTRAIT_POOL_MAX:
+                target_pool_id = pid
+                break
+
+        if target_pool_id:
+            pool_doc = pools[target_pool_id]
+            new_count = len(pool_streams.get(target_pool_id, [])) + 1
+            stream_doc = {
+                "stream_id": stream_id,
+                "stream_slug": slug,
+                "tiktok_username": username,
+                "youtube_stream_key": stream_key,
+                "rtmp_url": rtmp_url,
+                "orientation": "portrait",
+                "pool_id": target_pool_id,
+                "repo_1": pool_doc["repo_1"],
+                "repo_2": pool_doc["repo_2"],
+                "hosted_on_masters": bool(pool_doc.get("hosted_on_masters")),
+                "workflow_file": pool_doc.get("workflow_file", "relay.yml"),
+                "handoff_secret": handoff_secret,
+                "handoff_port": handoff_port,
+                "status": "active",
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            self.vault.save_stream(stream_id, stream_doc)
+            done_text = (
+                f"✅ <b>تمت إضافة البث الطولي بنجاح!</b>\n\n"
+                f"• <b>المعرّف:</b> <code>{stream_id}</code>\n"
+                f"• <b>تيك توك:</b> <code>@{html.escape(username)}</code>\n"
+                f"• <b>المجموعة:</b> <code>{target_pool_id}</code> [<b>{new_count}/{PORTRAIT_POOL_MAX}</b>]\n"
+                f"• <b>بورت التسليم:</b> <code>{handoff_port}</code>\n"
+                f"• <b>الحالة:</b> 🟢 سيبدأ تلقائياً خلال ثوانٍ (Hot-Reload) دون فصل بقية البثوث."
+            )
+            if msg_id:
+                self.edit_message(chat_id, msg_id, done_text, self.main_menu_keyboard())
+            else:
+                self.send_message(chat_id, done_text, self.main_menu_keyboard())
+            return
+
+        # Need a new pool
+        existing_nums = []
+        for pid in pools:
+            if pid.startswith("pool-") and pid[5:].isdigit():
+                existing_nums.append(int(pid[5:]))
+        next_num = (max(existing_nums) + 1) if existing_nums else 1
+        new_pool_id = f"pool-{next_num}"
+        pool_secret = secrets.token_hex(32)
+        pool_port = random.randint(20000, 59999)
+
+        update_prog(
+            f"⏳ <b>جاري إنشاء مجموعة طولية جديدة</b> <code>{new_pool_id}</code> [1/{PORTRAIT_POOL_MAX}]..."
+        )
+        r1_name, r2_name = self._generate_unique_repo_pair(new_pool_id)
+        r1_full = f"{self.owner}/{r1_name}"
+        r2_full = f"{self.owner}/{r2_name}"
+        created_repos: list[str] = []
+        hosted_on_masters = False
+        wf_file = "relay.yml"
+
+        try:
+            self.gh.create_repo(r1_name, f"Portrait Pool {new_pool_id} [Node A]", private=False)
+            created_repos.append(r1_full)
+            self.gh.create_repo(r2_name, f"Portrait Pool {new_pool_id} [Node B]", private=False)
+            created_repos.append(r2_full)
+            secrets_map = {
+                "GH_PAT": self.gh_pat,
+                "VAULT_REPO": self.vault_repo,
+                "STREAM_ID": new_pool_id,
+            }
+            if self.ts_oauth_client_id and self.ts_oauth_secret:
+                secrets_map["TS_OAUTH_CLIENT_ID"] = self.ts_oauth_client_id
+                secrets_map["TS_OAUTH_SECRET"] = self.ts_oauth_secret
+            for rf in (r1_full, r2_full):
+                for sn, sv in secrets_map.items():
+                    self.gh.set_repo_secret(rf, sn, sv)
+                self.gh.enable_actions_permissions(rf)
+            tpl_dir = os.path.join(TEMPLATES_DIR, "portrait")
+            self.gh.upload_template_directory(r1_full, tpl_dir, {"{{CRON_EXPR}}": "10,30,50 * * * *"})
+            self.gh.upload_template_directory(r2_full, tpl_dir, {"{{CRON_EXPR}}": "0,20,40 * * * *"})
+        except requests.exceptions.HTTPError as http_exc:
+            if http_exc.response is not None and http_exc.response.status_code == 403:
+                for rf in created_repos:
+                    try:
+                        self.gh.delete_repo(rf)
+                    except Exception:
+                        pass
+                hosted_on_masters = True
+                r1_full = str(self.settings.get("master_1_repo") or f"{self.owner}/master-1").strip()
+                r2_full = str(self.settings.get("master_2_repo") or f"{self.owner}/master-2").strip()
+                wf_file = f"portrait-{new_pool_id}.yml"
+                wf_path = f".github/workflows/{wf_file}"
+                wf_a = self._build_master_relay_workflow(new_pool_id, "portrait", f"rl-{new_pool_id}-a", "10,30,50 * * * *")
+                wf_b = self._build_master_relay_workflow(new_pool_id, "portrait", f"rl-{new_pool_id}-b", "0,20,40 * * * *")
+                self.gh.upload_file(r1_full, wf_path, wf_a.encode("utf-8"), f"Add portrait pool {new_pool_id} [skip ci]")
+                self.gh.upload_file(r2_full, wf_path, wf_b.encode("utf-8"), f"Add portrait pool {new_pool_id} [skip ci]")
+            else:
+                raise
+
+        pool_doc = {
+            "stream_id": new_pool_id,
+            "pool_id": new_pool_id,
+            "is_pool": True,
+            "orientation": "portrait",
+            "repo_1": r1_full,
+            "repo_2": r2_full,
+            "hosted_on_masters": hosted_on_masters,
+            "workflow_file": wf_file,
+            "handoff_secret": pool_secret,
+            "handoff_port": pool_port,
+            "node_1_ip": "",
+            "node_1_host": "",
+            "node_2_ip": "",
+            "node_2_host": "",
+            "status": "active",
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        self.vault.save_stream(new_pool_id, pool_doc)
+
+        stream_doc = {
+            "stream_id": stream_id,
+            "stream_slug": slug,
+            "tiktok_username": username,
+            "youtube_stream_key": stream_key,
+            "rtmp_url": rtmp_url,
+            "orientation": "portrait",
+            "pool_id": new_pool_id,
+            "repo_1": r1_full,
+            "repo_2": r2_full,
+            "hosted_on_masters": hosted_on_masters,
+            "workflow_file": wf_file,
+            "handoff_secret": handoff_secret,
+            "handoff_port": handoff_port,
+            "status": "active",
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        self.vault.save_stream(stream_id, stream_doc)
+        self.gh.trigger_workflow_dispatch(r1_full, wf_file, "main", {"receive": "false"})
+
+        done_text = (
+            f"✅ <b>تم إنشاء مجموعة طولية جديدة وتشغيل البث!</b>\n\n"
+            f"• <b>المعرّف:</b> <code>{stream_id}</code>\n"
+            f"• <b>تيك توك:</b> <code>@{html.escape(username)}</code>\n"
+            f"• <b>المجموعة:</b> <code>{new_pool_id}</code> [<b>1/{PORTRAIT_POOL_MAX}</b>]\n"
+            f"• <b>Node A:</b> <code>{r1_full}</code>\n"
+            f"• <b>Node B:</b> <code>{r2_full}</code>\n"
+            f"• <b>الحالة:</b> 🟢 نشط"
+        )
+        if msg_id:
+            self.edit_message(chat_id, msg_id, done_text, self.main_menu_keyboard())
+        else:
+            self.send_message(chat_id, done_text, self.main_menu_keyboard())
+
     def provision_new_stream(self, chat_id: int, draft: dict) -> None:
         slug = draft["stream_slug"]
         username = draft["tiktok_username"]
@@ -525,6 +710,12 @@ jobs:
         created_repos: list[str] = []
         vault_saved = False
         try:
+            if orientation == "portrait":
+                self._provision_portrait_pooled_stream(
+                    chat_id, msg_id, update_prog, stream_id, slug, username, stream_key, rtmp_url, handoff_secret, handoff_port
+                )
+                return
+
             repo_1_name, repo_2_name = self._generate_unique_repo_pair(slug)
             repo_1_full = f"{self.owner}/{repo_1_name}"
             repo_2_full = f"{self.owner}/{repo_2_name}"
@@ -713,7 +904,7 @@ jobs:
 
     # ---------------- UI Handlers ----------------
     def show_streams_list(self, chat_id: int, message_id: int) -> None:
-        streams = self.vault.list_streams()
+        streams = [s for s in self.vault.list_streams() if not s.get("is_pool")]
         if not streams:
             self.edit_message(
                 chat_id,
@@ -770,7 +961,7 @@ jobs:
     def show_system_status(self, chat_id: int, message_id: int) -> None:
         elapsed_min = (time.monotonic() - BOOT_TIME) / 60.0
         rem_min = max(0.0, HANDOFF_MIN - elapsed_min)
-        streams = self.vault.list_streams()
+        streams = [s for s in self.vault.list_streams() if not s.get("is_pool")]
         lines = [
             "📊 <b>حالة النظام والماستر</b>\n",
             f"• <b>الماستر النشط حالياً:</b> <code>{MY_NAME}</code>",
@@ -963,6 +1154,28 @@ jobs:
                     msg_id,
                     f"🗑️ جاري إلغاء التشغيلات وحذف البث <code>{slug}</code>...",
                 )
+                if s.get("orientation") == "portrait" and s.get("pool_id"):
+                    pid = s["pool_id"]
+                    self.vault.delete_stream(slug)
+                    _, pool_streams = self._get_portrait_pools()
+                    rem = len(pool_streams.get(pid, []))
+                    if rem == 0:
+                        self.gh.cancel_active_runs(s["repo_1"], workflow_file=wf_file)
+                        self.gh.cancel_active_runs(s["repo_2"], workflow_file=wf_file)
+                        if s.get("hosted_on_masters"):
+                            wf_path = f".github/workflows/{wf_file}"
+                            self.gh.delete_file(s["repo_1"], wf_path, f"Delete empty pool {pid} [skip ci]")
+                            self.gh.delete_file(s["repo_2"], wf_path, f"Delete empty pool {pid} [skip ci]")
+                        else:
+                            self.gh.delete_repo(s["repo_1"])
+                            self.gh.delete_repo(s["repo_2"])
+                        self.vault.delete_stream(pid)
+                        done_del = f"✅ تم حذف البث <code>{slug}</code> وإزالة المجموعة الفارغة <code>{pid}</code> بالكامل."
+                    else:
+                        done_del = f"✅ تم حذف البث <code>{slug}</code> من <code>{pid}</code> [<b>{rem}/{PORTRAIT_POOL_MAX}</b>] دون التأثير على بقية البثوث."
+                    self.edit_message(chat_id, msg_id, done_del, self.main_menu_keyboard())
+                    return
+
                 self.gh.cancel_active_runs(s["repo_1"], workflow_file=wf_file)
                 self.gh.cancel_active_runs(s["repo_2"], workflow_file=wf_file)
                 if s.get("hosted_on_masters"):
