@@ -445,10 +445,15 @@ class TelegramBot:
             self.admin_id = int(uid)
             self.settings["tg_admin_id"] = self.admin_id
             try:
+                latest_settings, sha = self.vault.read_json("config/settings.json")
+                merged = dict(latest_settings or self.settings)
+                merged["tg_admin_id"] = self.admin_id
+                self.settings = merged
                 self.vault.write_json(
                     "config/settings.json",
-                    self.settings,
+                    merged,
                     f"Auto-bind tg_admin_id={self.admin_id} [skip ci]",
+                    sha=sha,
                 )
                 log(f"Auto-bound tg_admin_id={self.admin_id} for @{uname} in relay-vault/config/settings.json")
             except Exception as exc:
@@ -703,10 +708,10 @@ class TelegramBot:
                     f"{self.api_base}/getUpdates",
                     params={
                         "offset": self.last_update_id + 1,
-                        "timeout": 25,
+                        "timeout": 12,
                         "allowed_updates": json.dumps(["message", "callback_query"]),
                     },
-                    timeout=35,
+                    timeout=20,
                 )
                 if resp.status_code == 409:
                     log("409 Conflict received; waiting 2s...")
@@ -766,9 +771,16 @@ def main() -> None:
         ACTIVE_EVENT.set()
         return {"activated": True, "was_standby": was_standby, "node": MY_NAME}
 
+    def trigger_shutdown() -> None:
+        SHUTDOWN_EVENT.set()
+        try:
+            bot.tg.close()
+        except Exception:
+            pass
+
     def quiesce_fn() -> None:
         log("Quiesce received; saving bot_state and exiting.")
-        SHUTDOWN_EVENT.set()
+        trigger_shutdown()
 
     def ready_fn() -> tuple[bool, dict]:
         if not READY_EVENT.is_set():
@@ -782,8 +794,8 @@ def main() -> None:
     start_control_server(ready_fn=ready_fn, activate_fn=activate_fn, quiesce_fn=quiesce_fn)
     READY_EVENT.set()
 
-    signal.signal(signal.SIGTERM, lambda *_: SHUTDOWN_EVENT.set())
-    signal.signal(signal.SIGINT, lambda *_: SHUTDOWN_EVENT.set())
+    signal.signal(signal.SIGTERM, lambda *_: trigger_shutdown())
+    signal.signal(signal.SIGINT, lambda *_: trigger_shutdown())
 
     standby_since = time.monotonic()
     while not SHUTDOWN_EVENT.is_set() and not ACTIVE_EVENT.is_set():
