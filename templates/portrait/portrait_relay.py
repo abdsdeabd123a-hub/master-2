@@ -674,18 +674,20 @@ def main() -> None:
         }
 
     vault = VaultStreamClient()
-    init_cfg = vault.fetch_stream_config(bypass_cache=True) or {}
-    handoff_port = int(init_cfg.get("handoff_port") or os.environ.get("HANDOFF_PORT", "35000"))
+    worker_mode = os.environ.get("PORTRAIT_WORKER_MODE", "0") == "1"
+    if not worker_mode:
+        init_cfg = vault.fetch_stream_config(bypass_cache=True) or {}
+        handoff_port = int(init_cfg.get("handoff_port") or os.environ.get("HANDOFF_PORT", "35000"))
 
-    start_control_server(
-        ready_fn=ready_fn,
-        activate_fn=activate_fn,
-        quiesce_fn=quiesce_fn,
-        vault_client=vault,
-        my_repo=os.environ.get("GITHUB_REPOSITORY", ""),
-        bind_ip=os.environ.get("TS_IP", ""),
-        port=handoff_port,
-    )
+        start_control_server(
+            ready_fn=ready_fn,
+            activate_fn=activate_fn,
+            quiesce_fn=quiesce_fn,
+            vault_client=vault,
+            my_repo=os.environ.get("GITHUB_REPOSITORY", ""),
+            bind_ip=os.environ.get("TS_IP", ""),
+            port=handoff_port,
+        )
     signal.signal(signal.SIGTERM, lambda *_: SHUTDOWN_EVENT.set())
     signal.signal(signal.SIGINT, lambda *_: SHUTDOWN_EVENT.set())
     deadline = BOOT_TIME + MAX_RUNTIME_MIN * 60
