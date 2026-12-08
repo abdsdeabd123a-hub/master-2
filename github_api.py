@@ -21,6 +21,9 @@ def _encrypt_secret(public_key_b64: str, secret_value: str) -> str:
 
 
 class GitHubAutomation:
+    RETRY_DELAYS = (2, 4, 8, 15)
+    TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
+
     def __init__(self, gh_pat: str):
         self.gh_pat = gh_pat.strip()
         self.session = requests.Session()
@@ -32,17 +35,40 @@ class GitHubAutomation:
             }
         )
 
+    def _request(self, method: str, url: str, **kwargs) -> requests.Response:
+        """Execute a GitHub API request with exponential backoff on transient errors."""
+        last_exc: Optional[Exception] = None
+        for attempt in range(len(self.RETRY_DELAYS) + 1):
+            try:
+                resp = self.session.request(method, url, **kwargs)
+            except requests.exceptions.RequestException as exc:
+                last_exc = exc
+                if attempt < len(self.RETRY_DELAYS):
+                    time.sleep(self.RETRY_DELAYS[attempt])
+                    continue
+                raise
+
+            if resp.status_code in self.TRANSIENT_STATUS_CODES and attempt < len(self.RETRY_DELAYS):
+                time.sleep(self.RETRY_DELAYS[attempt])
+                continue
+            return resp
+
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"GitHub API request failed: {method} {url}")
+
     def get_owner(self) -> str:
-        resp = self.session.get("https://api.github.com/user", timeout=15)
+        resp = self._request("GET", "https://api.github.com/user", timeout=15)
         resp.raise_for_status()
         return resp.json()["login"]
 
     def repo_exists(self, full_name: str) -> bool:
-        resp = self.session.get(f"https://api.github.com/repos/{full_name}", timeout=15)
+        resp = self._request("GET", f"https://api.github.com/repos/{full_name}", timeout=15)
         return resp.status_code == 200
 
     def create_repo(self, name: str, description: str = "", private: bool = False) -> dict:
-        resp = self.session.post(
+        resp = self._request(
+            "POST",
             "https://api.github.com/user/repos",
             json={
                 "name": name,
@@ -54,9 +80,11 @@ class GitHubAutomation:
         )
         if resp.status_code == 422:
             owner = self.get_owner()
-            existing = self.session.get(f"https://api.github.com/repos/{owner}/{name}", timeout=15)
-            existing.raise_for_status()
-            return existing.json()
+            full_name = f"{owner}/{name}"
+            if self.repo_exists(full_name):
+                existing = self._request("GET", f"https://api.github.com/repos/{full_name}", timeout=15)
+                existing.raise_for_status()
+                return existing.json()
         resp.raise_for_status()
         time.sleep(1.5)
         return resp.json()
@@ -65,21 +93,23 @@ class GitHubAutomation:
         return self.create_repo(name, description=description, private=True)
 
     def delete_repo(self, full_name: str) -> bool:
-        resp = self.session.delete(f"https://api.github.com/repos/{full_name}", timeout=20)
+        resp = self._request("DELETE", f"https://api.github.com/repos/{full_name}", timeout=20)
         if resp.status_code == 404:
             return False
         resp.raise_for_status()
         return True
 
     def set_repo_secret(self, full_name: str, secret_name: str, secret_value: str) -> None:
-        pk_resp = self.session.get(
+        pk_resp = self._request(
+            "GET",
             f"https://api.github.com/repos/{full_name}/actions/secrets/public-key",
             timeout=15,
         )
         pk_resp.raise_for_status()
         pk_data = pk_resp.json()
         encrypted = _encrypt_secret(pk_data["key"], secret_value)
-        put_resp = self.session.put(
+        put_resp = self._request(
+            "PUT",
             f"https://api.github.com/repos/{full_name}/actions/secrets/{secret_name}",
             json={
                 "encrypted_value": encrypted,
@@ -90,7 +120,8 @@ class GitHubAutomation:
         put_resp.raise_for_status()
 
     def enable_actions_permissions(self, full_name: str) -> None:
-        resp = self.session.put(
+        resp = self._request(
+            "PUT",
             f"https://api.github.com/repos/{full_name}/actions/permissions",
             json={"enabled": True, "allowed_actions": "all"},
             timeout=15,
@@ -100,18 +131,24 @@ class GitHubAutomation:
 
     def upload_file(self, full_name: str, repo_path: str, content_bytes: bytes, message: str) -> None:
         url = f"https://api.github.com/repos/{full_name}/contents/{repo_path.lstrip('/')}"
-        sha = None
-        chk = self.session.get(url, timeout=15)
-        if chk.status_code == 200:
-            sha = chk.json().get("sha")
-        body = {
-            "message": message,
-            "content": base64.b64encode(content_bytes).decode("ascii"),
-        }
-        if sha:
-            body["sha"] = sha
-        resp = self.session.put(url, json=body, timeout=20)
-        resp.raise_for_status()
+        encoded = base64.b64encode(content_bytes).decode("ascii")
+        for attempt in range(3):
+            sha = None
+            chk = self._request("GET", url, timeout=15)
+            if chk.status_code == 200:
+                sha = chk.json().get("sha")
+            body = {
+                "message": message,
+                "content": encoded,
+            }
+            if sha:
+                body["sha"] = sha
+            resp = self._request("PUT", url, json=body, timeout=20)
+            if resp.status_code in (409, 422) and attempt < 2:
+                time.sleep(1.5)
+                continue
+            resp.raise_for_status()
+            return
 
     def upload_template_directory(
         self,
@@ -146,13 +183,14 @@ class GitHubAutomation:
         body: dict = {"ref": ref}
         if inputs:
             body["inputs"] = inputs
-        resp = self.session.post(url, json=body, timeout=15)
+        resp = self._request("POST", url, json=body, timeout=15)
         resp.raise_for_status()
 
     def cancel_active_runs(self, full_name: str) -> int:
         cancelled = 0
         for status in ("in_progress", "queued"):
-            resp = self.session.get(
+            resp = self._request(
+                "GET",
                 f"https://api.github.com/repos/{full_name}/actions/runs",
                 params={"status": status, "per_page": 20},
                 timeout=15,
@@ -161,7 +199,8 @@ class GitHubAutomation:
                 continue
             for run in resp.json().get("workflow_runs", []):
                 run_id = run["id"]
-                c = self.session.post(
+                c = self._request(
+                    "POST",
                     f"https://api.github.com/repos/{full_name}/actions/runs/{run_id}/cancel",
                     timeout=15,
                 )
@@ -171,7 +210,8 @@ class GitHubAutomation:
 
     def get_active_run(self, full_name: str) -> Optional[dict]:
         for status in ("in_progress", "queued"):
-            resp = self.session.get(
+            resp = self._request(
+                "GET",
                 f"https://api.github.com/repos/{full_name}/actions/runs",
                 params={"status": status, "per_page": 1},
                 timeout=15,
