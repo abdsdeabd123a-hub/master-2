@@ -52,7 +52,7 @@ PROFILES = {
     #            عرض   ارتفاع  fps  bitrate(kbps)  level
     "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 28000, "level": "5.2"},
     "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 9500, "maxrate": 11000, "bufsize": 19000, "level": "5.1"},
-    "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 10000, "level": "4.2"},
+    "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 6500, "maxrate": 7500, "bufsize": 13000, "level": "4.2"},
     "720p60":  {"w": 1280, "h": 720,  "fps": 60, "vb": 6000,  "level": "4.2"},
 }
 PROFILE_ORDER = ["4k60", "1440p60", "1080p60", "720p60"]
@@ -620,7 +620,7 @@ def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
             "-g", str(fps * 2), "-keyint_min", str(fps * 2), "-sc_threshold", "0", "-bf", "0",
             "-force_key_frames", "expr:gte(t,n_forced*2)",
             "-b:v", f"{vb}k", "-minrate", f"{min_vb}k", "-maxrate", f"{max_vb}k", "-bufsize", f"{buf_vb}k"]
-    cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", str(AUDIO_RATE), "-ac", "2"]
+    cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", str(AUDIO_RATE), "-ac", "2"]
     cmd += ["-max_muxing_queue_size", "4096"] + out_args
     return cmd
 
