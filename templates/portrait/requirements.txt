@@ -1,0 +1,4 @@
+requests>=2.31.0
+streamlink>=6.7.0
+yt-dlp>=2024.8.6
+TikTokLive>=6.0.0

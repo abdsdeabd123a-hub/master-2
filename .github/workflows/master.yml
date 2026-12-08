@@ -1,0 +1,187 @@
+name: master-bot-24-7
+
+on:
+  workflow_dispatch:
+    inputs:
+      receive:
+        description: "تشغيل في وضع الانتظار للاستلام من الماستر الآخر"
+        required: false
+        default: "false"
+  schedule:
+    - cron: '*/20 * * * *'
+
+env:
+  WORKFLOW_FILE: master.yml
+  HANDOFF_MIN: "340"
+  LAST_MIN: "356"
+  READY_WAIT_SEC: "120"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: تحديد هوية الماستر والنظير
+        id: meta
+        run: |
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          if [ "$REPO_NAME" = "master-1" ]; then
+            PEER_NAME="master-2"
+          else
+            PEER_NAME="master-1"
+          fi
+          echo "MY_NAME=$REPO_NAME" >> "$GITHUB_ENV"
+          echo "PEER_NAME=$PEER_NAME" >> "$GITHUB_ENV"
+          echo "PEER_REPO=$OWNER/$PEER_NAME" >> "$GITHUB_ENV"
+
+      - name: حارس منع تكرار التشغيل
+        id: guard
+        if: github.event_name == 'schedule'
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GHT: ${{ github.token }}
+        run: |
+          count() {
+            local tok="$1" repo="$2" status="$3" out
+            out=$(curl -sf --retry 3 --retry-delay 2 \
+              -H "Authorization: Bearer $tok" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$repo/actions/runs?status=$status&per_page=1" | jq -r '.total_count // "ERR"' 2>/dev/null) || out="ERR"
+            echo "$out"
+          }
+          me_prog=$(count "$GHT" "${{ github.repository }}" in_progress)
+          me_q=$(count "$GHT" "${{ github.repository }}" queued)
+          peer_prog=$(count "$GH_PAT" "$PEER_REPO" in_progress)
+          peer_q=$(count "$GH_PAT" "$PEER_REPO" queued)
+          echo "me=($me_prog,$me_q) peer=($peer_prog,$peer_q)"
+          if [ "$me_prog" = "ERR" ] || [ "$me_q" = "ERR" ] || [ "$peer_prog" = "ERR" ] || [ "$peer_q" = "ERR" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ $(( me_prog + me_q )) -gt 1 ] || [ $(( peer_prog + peer_q )) -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "ماستر آخر نشط حالياً، سيتم الخروج."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
+
+      - name: تسجيل وقت البداية
+        if: steps.guard.outputs.skip != 'true'
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: تثبيت المتطلبات
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq jq python3-venv > /dev/null
+          python3 -m venv "$HOME/.venv"
+          "$HOME/.venv/bin/pip" install --no-cache-dir --upgrade pip -q
+          "$HOME/.venv/bin/pip" install --no-cache-dir -r requirements.txt
+          echo "$HOME/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Connect Tailscale
+        if: steps.guard.outputs.skip != 'true'
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          args: --hostname=${{ github.event.repository.name }} --accept-dns=false
+
+      - name: فحص ملفات بايثون (py_compile)
+        if: steps.guard.outputs.skip != 'true'
+        run: python3 -m py_compile bot.py github_api.py vault_client.py control_server.py
+
+      - name: تشغيل بوت التليجرام
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          VAULT_REPO: ${{ secrets.VAULT_REPO }}
+          MY_NAME: ${{ env.MY_NAME }}
+          HANDOFF_MIN: ${{ env.HANDOFF_MIN }}
+        run: |
+          rm -f /tmp/standby_mode
+          if [ "${{ github.event.inputs.receive }}" = "true" ]; then
+            echo "1" > /tmp/standby_mode
+          fi
+          chmod +x start_master.sh
+          setsid nohup bash start_master.sh > master.log 2>&1 &
+          echo $! > /tmp/master_bot.pid
+
+          ok=0
+          for i in $(seq 1 $(( READY_WAIT_SEC / 2 ))); do
+            if curl -sf --max-time 2 "http://127.0.0.1:9001/ready" > /dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ok" != "1" ]; then
+            cat master.log || true
+            exit 1
+          fi
+          echo "✅ بوت الماستر ($MY_NAME) جاهز ويعمل."
+
+      - name: التبديل التلقائي إلى الماستر الآخر بعد 340 دقيقة
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          elapsed() { echo $(( $(date +%s) - JOB_START )); }
+
+          peer_runs() {
+            for s in in_progress queued; do
+              curl -sf --max-time 10 -H "Authorization: Bearer $GH_PAT" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$PEER_REPO/actions/runs?status=$s&per_page=1" | jq '.total_count // 0' 2>/dev/null || echo 0
+            done | awk '{n+=$1} END{print n+0}'
+          }
+
+          dispatch_peer() {
+            curl -s -o /dev/null -w "%{http_code}" -X POST \
+              -H "Authorization: Bearer $GH_PAT" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$PEER_REPO/actions/workflows/$WORKFLOW_FILE/dispatches" \
+              -d '{"ref":"main","inputs":{"receive":"true"}}'
+          }
+
+          discover_peer_ip() {
+            sudo tailscale status --json | jq -r --arg n "$PEER_NAME" \
+              '[.Peer[]? | select(.Online==true) | select(.HostName|test("^"+$n+"(-[0-9]+)?$"))] | sort_by(.Created) | last | .TailscaleIPs[0] // empty'
+          }
+
+          wait_sec=$(( HANDOFF_MIN*60 - $(elapsed) ))
+          [ "$wait_sec" -gt 0 ] && sleep "$wait_sec"
+
+          READY=0; LAST_DISPATCH=-9999; IP=""
+          while [ "$(elapsed)" -lt $(( LAST_MIN*60 )) ]; do
+            IP=$(discover_peer_ip)
+            if [ -z "$IP" ]; then
+              if [ $(( $(elapsed) - LAST_DISPATCH )) -ge 180 ] && [ "$(peer_runs)" -eq 0 ]; then
+                echo "Dispatching $PEER_REPO -> $(dispatch_peer)"
+                LAST_DISPATCH=$(elapsed)
+              fi
+            elif curl -sf --max-time 5 "http://$IP:9001/ready" > /dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 10
+          done
+
+          if [ "$READY" = "1" ]; then
+            echo "🔄 إيقاف البوت المحلي وحفظ bot_state.json..."
+            if [ -f /tmp/master_bot.pid ]; then
+              kill -TERM "$(cat /tmp/master_bot.pid)" 2>/dev/null || true
+            fi
+            sleep 3
+            for attempt in 1 2 3 4 5; do
+              if curl -sf --max-time 5 -X POST "http://$IP:9001/activate" > /dev/null 2>&1; then
+                echo "✅ تم تسليم البوت إلى $PEER_NAME بنجاح!"
+                break
+              fi
+              sleep 1
+            done
+          else
+            echo "⚠️ لم يستجب $PEER_NAME في الوقت المحدد."
+          fi
