@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import secrets
 import sys
 import threading
 from typing import Optional
@@ -110,6 +111,48 @@ class VaultStreamClient:
                 return dict(data)
             raise RuntimeError("Failed to register node network after 3 attempts")
 
+    def prepare_handoff(self, my_repo: str) -> dict:
+        """Clear peer's stale IP and rotate handoff_nonce before dispatching the peer."""
+        url = self._file_url()
+        nonce = secrets.token_hex(8)
+        with self._lock:
+            for attempt in range(3):
+                resp = self._session.get(url, timeout=15)
+                resp.raise_for_status()
+                payload = resp.json()
+                sha = payload["sha"]
+                data = json.loads(base64.b64decode(payload["content"]).decode("utf-8"))
+
+                if my_repo == data.get("repo_1"):
+                    data["node_2_ip"] = ""
+                    data["node_2_host"] = ""
+                elif my_repo == data.get("repo_2"):
+                    data["node_1_ip"] = ""
+                    data["node_1_host"] = ""
+                else:
+                    raise RuntimeError(f"Repository {my_repo} does not belong to stream {self.stream_id}")
+                data["handoff_nonce"] = nonce
+
+                encoded = base64.b64encode(
+                    (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+                ).decode("ascii")
+                put = self._session.put(
+                    url,
+                    json={
+                        "message": f"Prepare handoff from {my_repo} [skip ci]",
+                        "content": encoded,
+                        "sha": sha,
+                    },
+                    timeout=15,
+                )
+                if put.status_code in (409, 422) and attempt < 2:
+                    continue
+                put.raise_for_status()
+                self._cached = data
+                self._etag = None
+                return dict(data)
+            raise RuntimeError("Failed to prepare handoff after 3 attempts")
+
     @staticmethod
     def get_pair_info(cfg: dict, my_repo: str) -> tuple[str, str, int, str]:
         """Returns (peer_repo, peer_ip, handoff_port, handoff_secret)."""
@@ -143,6 +186,16 @@ def _cli() -> None:
             "peer_ip": peer_ip,
             "handoff_port": port,
             "handoff_secret": secret,
+        }))
+    elif cmd == "--prepare-handoff":
+        cfg = client.prepare_handoff(my_repo)
+        peer_repo, peer_ip, port, _ = client.get_pair_info(cfg, my_repo)
+        print(json.dumps({
+            "stream_id": client.stream_id,
+            "peer_repo": peer_repo,
+            "peer_ip": peer_ip,
+            "handoff_port": port,
+            "handoff_nonce": cfg.get("handoff_nonce", ""),
         }))
     elif cmd == "--peer-info":
         cfg = client.fetch_stream_config(bypass_cache=True) or {}
