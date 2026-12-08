@@ -111,11 +111,8 @@ jobs:
           tags: tag:ci
           args: --hostname=${{ env.TS_HOST }} --accept-dns=false
 
-      - name: تسجيل عنوان Tailscale في ملف البث الحصري
+      - name: الحصول على عنوان Tailscale
         if: steps.guard.outputs.skip != 'true'
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-          VAULT_REPO: ${{ secrets.VAULT_REPO }}
         run: |
           TS_IP=$(tailscale ip -4 2>/dev/null | head -n 1 || sudo tailscale ip -4 | head -n 1)
           if [ -z "$TS_IP" ]; then
@@ -123,14 +120,12 @@ jobs:
             exit 1
           fi
           echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
-          export TS_IP
-          python3 vault_client.py --register
 
       - name: فحص ملفات بايثون (py_compile)
         if: steps.guard.outputs.skip != 'true'
         run: python3 -m py_compile runner.py tiktok_relay.py vault_client.py control_server.py
 
-      - name: تشغيل محرك البث العرضي
+      - name: تشغيل محرك البث العرضي ثم تسجيل العنوان بعد الجاهزية
         if: steps.guard.outputs.skip != 'true'
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
@@ -160,7 +155,8 @@ jobs:
             cat relay.log || true
             exit 1
           fi
-          echo "✅ محرك البث جاهز على $TS_IP:$HANDOFF_PORT."
+          python3 vault_client.py --register
+          echo "✅ محرك البث جاهز ومسجّل على $TS_IP:$HANDOFF_PORT."
 
       - name: التبديل التلقائي بعد 340 دقيقة عبر Tailscale (1-to-1)
         if: steps.guard.outputs.skip != 'true'
@@ -192,8 +188,12 @@ jobs:
           wait_sec=$(( HANDOFF_MIN*60 - $(elapsed) ))
           [ "$wait_sec" -gt 0 ] && sleep "$wait_sec"
 
-          READY=0; LAST_DISPATCH=-9999; PEER_IP=""
+          READY=0; LAST_DISPATCH=-9999; PEER_IP=""; PEER_CLEARED=0
           while [ "$(elapsed)" -lt $(( LAST_MIN*60 )) ]; do
+            if [ "$PEER_CLEARED" -eq 0 ]; then
+              python3 vault_client.py --prepare-handoff > /dev/null
+              PEER_CLEARED=1
+            fi
             if [ $(( $(elapsed) - LAST_DISPATCH )) -ge 180 ] && [ "$(peer_runs)" -eq 0 ]; then
               echo "Dispatching $PEER_REPO -> $(dispatch_peer)"
               LAST_DISPATCH=$(elapsed)
