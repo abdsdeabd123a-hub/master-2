@@ -1,4 +1,4 @@
-name: tiktok-youtube-relay
+name: tiktok-youtube-relay-landscape
 
 run-name: Relay | ${{ inputs.tiktok_username }} [${{ inputs.stream_id }}]${{ inputs.handover_from && format(' <- {0}', inputs.handover_from) || '' }}
 
@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       stream_id:
-        description: "Stream ID in relay-vault/streams/<id>.json"
+        description: "Stream or Pool ID in relay-vault/streams/<id>.json"
         required: true
         type: string
       tiktok_username:
-        description: "TikTok username"
+        description: "TikTok username or Pool label"
         required: false
         type: string
         default: ""
@@ -20,7 +20,7 @@ on:
         type: string
         default: ""
       receive:
-        description: "Receive stream in standby mode from partner repo"
+        description: "Receive stream/pool in standby mode from partner repo"
         required: false
         type: string
         default: "false"
@@ -53,7 +53,7 @@ jobs:
           HANDOVER_FROM: ${{ inputs.handover_from }}
         run: python3 "$GITHUB_WORKSPACE/scripts/relay_ops.py" bootstrap
 
-      - name: Load stream metadata & generate unique Tailscale hostname
+      - name: Load metadata & generate unique Tailscale hostname
         if: env.RELAY_SKIP != '1'
         id: meta
         env:
@@ -64,6 +64,7 @@ jobs:
           TS_HOST="relay-${STREAM_ID}-${GITHUB_RUN_ID}"
           echo "TS_HOST=$TS_HOST" >> "$GITHUB_ENV"
           echo "STREAM_ID=$STREAM_ID" >> "$GITHUB_ENV"
+          echo "POOL_ID=$STREAM_ID" >> "$GITHUB_ENV"
           echo "VAULT_REPO=$VAULT_REPO" >> "$GITHUB_ENV"
 
           B64=$(curl -sf --retry 3 --retry-delay 2 \
@@ -134,19 +135,19 @@ jobs:
         if: env.RELAY_SKIP != '1'
         run: python3 -m py_compile runner.py tiktok_relay.py vault_client.py control_server.py
 
-      - name: Launch landscape relay & register ready endpoint
+      - name: Launch relay engine & register ready endpoint
         if: env.RELAY_SKIP != '1'
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
           VAULT_REPO: ${{ env.VAULT_REPO }}
           MAX_RUNTIME_MIN: ${{ env.MAX_RUNTIME_MIN }}
+          POOL_ID: ${{ inputs.stream_id }}
         run: |
           rm -f /tmp/standby_mode
           if [ "${{ inputs.receive }}" = "true" ]; then
             echo "1" > /tmp/standby_mode
           fi
-          chmod +x start.sh
-          setsid nohup bash start.sh > relay.log 2>&1 &
+          chmod +x start.sh && setsid nohup bash start.sh > relay.log 2>&1 &
 
           ok=0
           for i in $(seq 1 $(( READY_WAIT_SEC / 2 ))); do
@@ -165,7 +166,7 @@ jobs:
             exit 1
           fi
           python3 vault_client.py --register
-          echo "Relay engine ready & registered on $TS_IP:$HANDOFF_PORT (MAX_RUNTIME_MIN=$MAX_RUNTIME_MIN)."
+          echo "Engine ready & registered on $TS_IP:$HANDOFF_PORT (MAX_RUNTIME_MIN=$MAX_RUNTIME_MIN)."
 
       - name: Partner handover via Tailscale (1-to-1 isolated)
         if: env.RELAY_SKIP != '1'
@@ -204,8 +205,8 @@ jobs:
           READY=0; LAST_DISPATCH=-9999; PEER_IP=""; PEER_CLEARED=0
           while [ "$(elapsed)" -lt $(( LAST_MIN * 60 )) ]; do
             GH_TOKEN="$GH_PAT" python3 "$GITHUB_WORKSPACE/scripts/relay_ops.py" should-dispatch || {
-              echo "Stream removed from vault; stopping local relay without handover."
-              pkill -TERM -f "runner.py|tiktok_relay.py" || true
+              echo "Target removed from vault; stopping without handover."
+              pkill -TERM -f "pool_runner.py|runner.py|tiktok_relay.py|portrait_relay.py" || true
               pkill -KILL -x ffmpeg || true
               exit 0
             }
@@ -214,7 +215,7 @@ jobs:
               PEER_CLEARED=1
             fi
             if [ $(( $(elapsed) - LAST_DISPATCH )) -ge 180 ] && [ "$(peer_stream_runs)" -eq 0 ]; then
-              echo "Dispatching $PEER_REPO for stream $STREAM_ID -> $(dispatch_peer)"
+              echo "Dispatching $PEER_REPO for $STREAM_ID -> $(dispatch_peer)"
               LAST_DISPATCH=$(elapsed)
             fi
             PEER_IP=$(get_peer_ip)

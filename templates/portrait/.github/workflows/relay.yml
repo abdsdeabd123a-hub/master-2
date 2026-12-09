@@ -1,36 +1,71 @@
-name: tiktok-youtube-relay
+name: tiktok-youtube-relay-portrait-pool
+
+run-name: Relay | ${{ inputs.tiktok_username }} [${{ inputs.stream_id }}]${{ inputs.handover_from && format(' <- {0}', inputs.handover_from) || '' }}
 
 on:
   workflow_dispatch:
     inputs:
-      receive:
-        description: "استلام البث في وضع Pre-warm من المستودع الشريك"
+      stream_id:
+        description: "Stream or Pool ID in relay-vault/streams/<id>.json"
+        required: true
+        type: string
+      tiktok_username:
+        description: "TikTok username or Pool label"
         required: false
+        type: string
+        default: ""
+      handover_from:
+        description: "Outgoing partner run ID (set automatically during handover)"
+        required: false
+        type: string
+        default: ""
+      receive:
+        description: "Receive stream/pool in standby mode from partner repo"
+        required: false
+        type: string
         default: "false"
-  schedule:
-    - cron: '{{CRON_EXPR}}'
+
+concurrency:
+  group: relay-${{ inputs.stream_id }}
+  cancel-in-progress: false
 
 env:
-  WORKFLOW_FILE: relay.yml
-  HANDOFF_MIN: "340"
+  WORKFLOW_FILE: relay-portrait.yml
   LAST_MIN: "356"
   READY_WAIT_SEC: "120"
+
+defaults:
+  run:
+    working-directory: templates/portrait
 
 jobs:
   relay:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - name: تحميل بيانات الزوج الحصرية وتوليد اسم Tailscale العشوائي
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Bootstrap (Duplicate Guard, Jitter & Vault Check)
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          STREAM_ID: ${{ inputs.stream_id }}
+          HANDOVER_FROM: ${{ inputs.handover_from }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/relay_ops.py" bootstrap
+
+      - name: Load metadata & generate unique Tailscale hostname
+        if: env.RELAY_SKIP != '1'
         id: meta
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
-          VAULT_REPO: ${{ secrets.VAULT_REPO }}
-          STREAM_ID: ${{ secrets.STREAM_ID }}
+          VAULT_REPO: ${{ secrets.VAULT_REPO || 'abdsdeabd123a-hub/relay-vault' }}
+          STREAM_ID: ${{ inputs.stream_id }}
         run: |
-          TS_HOST="ts-${GITHUB_REPOSITORY#*/}-${GITHUB_RUN_ID}-${RANDOM}"
+          TS_HOST="relay-${STREAM_ID}-${GITHUB_RUN_ID}"
           echo "TS_HOST=$TS_HOST" >> "$GITHUB_ENV"
           echo "STREAM_ID=$STREAM_ID" >> "$GITHUB_ENV"
+          echo "POOL_ID=$STREAM_ID" >> "$GITHUB_ENV"
+          echo "VAULT_REPO=$VAULT_REPO" >> "$GITHUB_ENV"
 
           B64=$(curl -sf --retry 3 --retry-delay 2 \
             -H "Authorization: Bearer $GH_PAT" \
@@ -38,17 +73,17 @@ jobs:
             "https://api.github.com/repos/$VAULT_REPO/contents/streams/$STREAM_ID.json" | jq -r '.content')
           CFG=$(echo "$B64" | tr -d '\n' | base64 -d)
 
-          R1=$(echo "$CFG" | jq -r '.repo_1')
-          R2=$(echo "$CFG" | jq -r '.repo_2')
-          PORT=$(echo "$CFG" | jq -r '.handoff_port')
-          SECRET=$(echo "$CFG" | jq -r '.handoff_secret')
+          R1=$(echo "$CFG" | jq -r '.repo_1 // "abdsdeabd123a-hub/master-1"')
+          R2=$(echo "$CFG" | jq -r '.repo_2 // "abdsdeabd123a-hub/master-2"')
+          PORT=$(echo "$CFG" | jq -r '.handoff_port // 35000')
+          SECRET=$(echo "$CFG" | jq -r '.handoff_secret // ""')
 
           if [ "$GITHUB_REPOSITORY" = "$R1" ]; then
             PEER_REPO="$R2"
           elif [ "$GITHUB_REPOSITORY" = "$R2" ]; then
             PEER_REPO="$R1"
           else
-            echo "خطأ عزل: هذا المستودع لا ينتمي إلى الزوج $STREAM_ID"
+            echo "Isolation error: $GITHUB_REPOSITORY does not belong to $STREAM_ID"
             exit 1
           fi
 
@@ -56,44 +91,12 @@ jobs:
           echo "HANDOFF_PORT=$PORT" >> "$GITHUB_ENV"
           echo "HANDOFF_SECRET=$SECRET" >> "$GITHUB_ENV"
 
-      - name: حارس منع تكرار التشغيل
-        id: guard
-        if: github.event_name == 'schedule'
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-          GHT: ${{ github.token }}
-        run: |
-          count() {
-            local tok="$1" repo="$2" status="$3" out
-            out=$(curl -sf --retry 3 --retry-delay 2 \
-              -H "Authorization: Bearer $tok" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/$repo/actions/runs?status=$status&per_page=1" | jq -r '.total_count // "ERR"' 2>/dev/null) || out="ERR"
-            echo "$out"
-          }
-          me_prog=$(count "$GHT" "${{ github.repository }}" in_progress)
-          me_q=$(count "$GHT" "${{ github.repository }}" queued)
-          peer_prog=$(count "$GH_PAT" "$PEER_REPO" in_progress)
-          peer_q=$(count "$GH_PAT" "$PEER_REPO" queued)
-          echo "me=($me_prog,$me_q) peer=($peer_prog,$peer_q)"
-          if [ "$me_prog" = "ERR" ] || [ "$me_q" = "ERR" ] || [ "$peer_prog" = "ERR" ] || [ "$peer_q" = "ERR" ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ $(( me_prog + me_q )) -gt 1 ] || [ $(( peer_prog + peer_q )) -gt 0 ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "نسخة أخرى نشطة حالياً، سيتم الخروج."
-          fi
-
-      - uses: actions/checkout@v4
-
-
-      - name: تسجيل وقت البداية
-        if: steps.guard.outputs.skip != 'true'
+      - name: Record start timestamp
+        if: env.RELAY_SKIP != '1'
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
-      - name: تثبيت المتطلبات
-        if: steps.guard.outputs.skip != 'true'
+      - name: Install dependencies
+        if: env.RELAY_SKIP != '1'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq jq ffmpeg mbuffer python3-venv > /dev/null
@@ -102,10 +105,8 @@ jobs:
           "$HOME/.venv/bin/pip" install --no-cache-dir -r requirements.txt
           echo "$HOME/.venv/bin" >> "$GITHUB_PATH"
 
-
-
       - name: Connect Tailscale
-        if: steps.guard.outputs.skip != 'true'
+        if: env.RELAY_SKIP != '1'
         uses: tailscale/github-action@v3
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
@@ -113,33 +114,40 @@ jobs:
           tags: tag:ci
           args: --hostname=${{ env.TS_HOST }} --accept-dns=false
 
-      - name: الحصول على عنوان Tailscale
-        if: steps.guard.outputs.skip != 'true'
+      - name: Get Tailscale IPv4
+        if: env.RELAY_SKIP != '1'
         run: |
           TS_IP=$(tailscale ip -4 2>/dev/null | head -n 1 || sudo tailscale ip -4 | head -n 1)
           if [ -z "$TS_IP" ]; then
-            echo "تعذر الحصول على Tailscale IPv4"
+            echo "Failed to get Tailscale IPv4"
             exit 1
           fi
           echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
 
-      - name: فحص ملفات بايثون (py_compile)
-        if: steps.guard.outputs.skip != 'true'
-        run: python3 -m py_compile portrait_relay.py flv_engine.py vault_client.py control_server.py
+      - name: Start Vault Watcher Daemon
+        if: env.RELAY_SKIP != '1'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          STREAM_ID: ${{ inputs.stream_id }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/relay_ops.py" start-watch
 
-      - name: تشغيل محرك البث الطولي ثم تسجيل العنوان بعد الجاهزية
-        if: steps.guard.outputs.skip != 'true'
+      - name: Verify Python syntax (py_compile)
+        if: env.RELAY_SKIP != '1'
+        run: python3 -m py_compile pool_runner.py portrait_relay.py vault_client.py control_server.py
+
+      - name: Launch relay engine & register ready endpoint
+        if: env.RELAY_SKIP != '1'
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
-          VAULT_REPO: ${{ secrets.VAULT_REPO }}
-          MAX_RUNTIME_MIN: ${{ env.HANDOFF_MIN }}
+          VAULT_REPO: ${{ env.VAULT_REPO }}
+          MAX_RUNTIME_MIN: ${{ env.MAX_RUNTIME_MIN }}
+          POOL_ID: ${{ inputs.stream_id }}
         run: |
           rm -f /tmp/standby_mode
-          if [ "${{ github.event.inputs.receive }}" = "true" ]; then
+          if [ "${{ inputs.receive }}" = "true" ]; then
             echo "1" > /tmp/standby_mode
           fi
-          chmod +x start.sh
-          setsid nohup bash start.sh > relay.log 2>&1 &
+          setsid nohup python3 -u pool_runner.py > relay.log 2>&1 &
 
           ok=0
           for i in $(seq 1 $(( READY_WAIT_SEC / 2 ))); do
@@ -158,46 +166,56 @@ jobs:
             exit 1
           fi
           python3 vault_client.py --register
-          echo "✅ محرك البث الطولي جاهز ومسجّل على $TS_IP:$HANDOFF_PORT."
+          echo "Engine ready & registered on $TS_IP:$HANDOFF_PORT (MAX_RUNTIME_MIN=$MAX_RUNTIME_MIN)."
 
-      - name: التبديل التلقائي بعد 340 دقيقة عبر Tailscale (1-to-1)
-        if: steps.guard.outputs.skip != 'true'
+      - name: Partner handover via Tailscale (1-to-1 isolated)
+        if: env.RELAY_SKIP != '1'
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
-          VAULT_REPO: ${{ secrets.VAULT_REPO }}
+          VAULT_REPO: ${{ env.VAULT_REPO }}
         run: |
           elapsed() { echo $(( $(date +%s) - JOB_START )); }
 
-          peer_runs() {
-            for s in in_progress queued; do
-              curl -sf --max-time 10 -H "Authorization: Bearer $GH_PAT" -H "Accept: application/vnd.github+json" \
-                "https://api.github.com/repos/$PEER_REPO/actions/runs?status=$s&per_page=1" | jq '.total_count // 0' 2>/dev/null || echo 0
-            done | awk '{n+=$1} END{print n+0}'
+          peer_stream_runs() {
+            GH_TOKEN="$GH_PAT" python3 "$GITHUB_WORKSPACE/scripts/relay_ops.py" peer-active "$PEER_REPO" "$STREAM_ID"
           }
 
           dispatch_peer() {
+            GH_TOKEN="$GH_PAT" python3 "$GITHUB_WORKSPACE/scripts/relay_ops.py" should-dispatch || exit 0
+            PAYLOAD=$(jq -n \
+              --arg sid "$STREAM_ID" \
+              --arg user "${{ inputs.tiktok_username }}" \
+              --arg from "$GITHUB_RUN_ID" \
+              '{ref: "main", inputs: {stream_id: $sid, tiktok_username: $user, handover_from: $from, receive: "true"}}')
             curl -s -o /dev/null -w "%{http_code}" -X POST \
               -H "Authorization: Bearer $GH_PAT" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/$PEER_REPO/actions/workflows/$WORKFLOW_FILE/dispatches" \
-              -d '{"ref":"main","inputs":{"receive":"true"}}'
+              -d "$PAYLOAD"
           }
 
           get_peer_ip() {
             python3 vault_client.py --peer-info | jq -r '.peer_ip // empty'
           }
 
-          wait_sec=$(( HANDOFF_MIN*60 - $(elapsed) ))
+          HANDOFF_SEC=$(( ${HANDOFF_MIN:-338} * 60 ))
+          wait_sec=$(( HANDOFF_SEC - $(elapsed) ))
           [ "$wait_sec" -gt 0 ] && sleep "$wait_sec"
 
           READY=0; LAST_DISPATCH=-9999; PEER_IP=""; PEER_CLEARED=0
-          while [ "$(elapsed)" -lt $(( LAST_MIN*60 )) ]; do
+          while [ "$(elapsed)" -lt $(( LAST_MIN * 60 )) ]; do
+            GH_TOKEN="$GH_PAT" python3 "$GITHUB_WORKSPACE/scripts/relay_ops.py" should-dispatch || {
+              echo "Target removed from vault; stopping without handover."
+              pkill -TERM -f "pool_runner.py|runner.py|tiktok_relay.py|portrait_relay.py" || true
+              pkill -KILL -x ffmpeg || true
+              exit 0
+            }
             if [ "$PEER_CLEARED" -eq 0 ]; then
               python3 vault_client.py --prepare-handoff > /dev/null
               PEER_CLEARED=1
             fi
-            if [ $(( $(elapsed) - LAST_DISPATCH )) -ge 180 ] && [ "$(peer_runs)" -eq 0 ]; then
-              echo "Dispatching $PEER_REPO -> $(dispatch_peer)"
+            if [ $(( $(elapsed) - LAST_DISPATCH )) -ge 180 ] && [ "$(peer_stream_runs)" -eq 0 ]; then
+              echo "Dispatching $PEER_REPO for $STREAM_ID -> $(dispatch_peer)"
               LAST_DISPATCH=$(elapsed)
             fi
             PEER_IP=$(get_peer_ip)
@@ -213,25 +231,29 @@ jobs:
           done
 
           if [ "$READY" = "1" ]; then
-            echo "⚡ إيقاف البث المحلي (بدون FCUnpublish) وتفعيل الشريك $PEER_REPO ($PEER_IP:$HANDOFF_PORT)..."
+            echo "Stopping local RTMP stream (no FCUnpublish) and activating $PEER_REPO ($PEER_IP:$HANDOFF_PORT)..."
             curl -sf --max-time 3 -X POST \
               -H "X-Stream-Id: $STREAM_ID" \
               -H "X-Peer-Repo: $GITHUB_REPOSITORY" \
               -H "X-Handoff-Secret: $HANDOFF_SECRET" \
               "http://$TS_IP:$HANDOFF_PORT/quiesce" > /dev/null 2>&1 || true
             pkill -KILL -x ffmpeg || true
-            pkill -KILL -x mbuffer || true
             for attempt in 1 2 3 4 5; do
               if curl -sf --max-time 5 -X POST \
                 -H "X-Stream-Id: $STREAM_ID" \
                 -H "X-Peer-Repo: $GITHUB_REPOSITORY" \
                 -H "X-Handoff-Secret: $HANDOFF_SECRET" \
                 "http://$PEER_IP:$HANDOFF_PORT/activate" > /dev/null 2>&1; then
-                echo "✅ تم التبديل إلى $PEER_REPO بنجاح!"
+                echo "Handover to $PEER_REPO completed cleanly!"
                 break
               fi
               sleep 0.5
             done
           else
-            echo "⚠️ لم يستجب $PEER_REPO، استمرار حتى الحد الأقصى."
+            echo "Partner $PEER_REPO did not respond in time; continuing until max runtime."
           fi
+
+      - name: Print watcher logs on exit
+        if: always() && env.RELAY_SKIP != '1'
+        continue-on-error: true
+        run: python3 "$GITHUB_WORKSPACE/scripts/relay_ops.py" logs

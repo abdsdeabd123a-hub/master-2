@@ -1,8 +1,8 @@
-import os, random, signal, subprocess, sys, tempfile, time
+import os, random, subprocess, sys, tempfile, time
 from pathlib import Path
 import relay_core as rc
 
-SID = (os.environ.get("STREAM_ID") or os.environ.get("RELAY_STREAM_ID") or "").strip()
+SID = (os.environ.get("STREAM_ID") or os.environ.get("POOL_ID") or os.environ.get("RELAY_STREAM_ID") or "").strip()
 RUN_ID = os.environ.get("GITHUB_RUN_ID", "0")
 PEER = os.environ.get("HANDOVER_FROM", "").strip()
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
@@ -58,16 +58,17 @@ def cmd_bootstrap():
 
     set_env({
         "RELAY_STREAM_ID": SID,
+        "POOL_ID": SID,
         "RELAY_SKIP": "0",
         "RELAY_T0": str(int(time.time())),
         "MAX_RUNTIME_MIN": str(jitter),
         "HANDOFF_MIN": str(jitter),
     })
-    log("bootstrap ok: stream=%s run=%s handover_from=%s jitter_min=%d" % (SID, RUN_ID, PEER or "-", jitter))
+    log("bootstrap ok: target=%s run=%s handover_from=%s jitter_min=%d" % (SID, RUN_ID, PEER or "-", jitter))
 
 
 def kill_local_relay():
-    for pat in ("runner.py", "tiktok_relay.py", "streamlink", "ffmpeg"):
+    for pat in ("pool_runner.py", "runner.py", "tiktok_relay.py", "portrait_relay.py", "streamlink", "ffmpeg"):
         try:
             subprocess.run(["pkill", "-KILL", "-f", pat], check=False)
         except Exception:

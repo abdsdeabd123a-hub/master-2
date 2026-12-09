@@ -6,7 +6,10 @@
     "master-2"
   ],
   "primary": "master-1",
+  "max_portrait_per_pool": 15,
   "workflows": {
-    "default": "relay.yml"
+    "default": "relay.yml",
+    "landscape": "relay.yml",
+    "portrait": "relay-portrait.yml"
   }
 }

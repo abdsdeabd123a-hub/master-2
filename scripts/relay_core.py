@@ -12,6 +12,7 @@ OWNER = CFG.get("owner", "abdsdeabd123a-hub")
 VAULT = CFG.get("vault", "relay-vault")
 MASTERS = CFG.get("masters", ["master-1", "master-2"])
 PRIMARY = CFG.get("primary", MASTERS[0])
+MAX_POOL_SIZE = int(CFG.get("max_portrait_per_pool", 15))
 ACTIVE = ("queued", "in_progress", "waiting", "pending", "requested")
 SID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _TITLE = re.compile(r"\[([a-z0-9][a-z0-9-]*)\](?:\s*<-\s*\d+)?\s*$")
@@ -124,6 +125,15 @@ def vault_list():
     return sorted(x["name"][:-5] for x in j if x.get("type") == "file" and x["name"].endswith(".json"))
 
 
+def vault_all():
+    out = {}
+    for sid in vault_list():
+        d, _ = vault_get(sid)
+        if d:
+            out[sid] = d
+    return out
+
+
 def runs_for(repo, status):
     out, page = [], 1
     while page <= 5:
@@ -167,29 +177,104 @@ def sanitize(s):
     return s[:32].strip("-")
 
 
-def make_meta(sid, username, youtube_key, rtmp_url="rtmp://a.rtmp.youtube.com/live2", profile="1080p60", existing=None):
+def normalize_mode(mode):
+    m = (mode or "landscape").strip().lower()
+    if m in ("2", "p", "portrait", "vertical", "v", "طولي"):
+        return "portrait"
+    return "landscape"
+
+
+def allocate_pool(all_docs, sid):
+    existing = all_docs.get(sid) or {}
+    cur_pool = existing.get("pool_id")
+    counts = {}
+    for k, d in all_docs.items():
+        if k == sid or d.get("is_pool"):
+            continue
+        if normalize_mode(d.get("mode")) == "portrait" and d.get("status") == "active":
+            pid = d.get("pool_id") or "portrait-pool-1"
+            counts[pid] = counts.get(pid, 0) + 1
+    if cur_pool and counts.get(cur_pool, 0) < MAX_POOL_SIZE:
+        return cur_pool
+    idx = 1
+    while True:
+        pid = "portrait-pool-%d" % idx
+        if counts.get(pid, 0) < MAX_POOL_SIZE:
+            return pid
+        idx += 1
+
+
+def ensure_pool_doc(pool_id):
+    doc, sha = vault_get(pool_id)
+    if doc:
+        return doc
+    m = re.search(r"(\d+)$", pool_id)
+    num = int(m.group(1)) if m else 1
+    doc = {
+        "stream_id": pool_id,
+        "pool_id": pool_id,
+        "is_pool": True,
+        "type": "pool",
+        "mode": "portrait",
+        "status": "active",
+        "repo_1": "%s/%s" % (OWNER, MASTERS[0]),
+        "repo_2": "%s/%s" % (OWNER, MASTERS[1]),
+        "handoff_port": 36000 + num,
+        "handoff_secret": secrets.token_hex(16),
+        "updated_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    s, j = vault_put(pool_id, doc, sha)
+    if s not in (200, 201):
+        raise RuntimeError("pool vault write failed: HTTP %s %s" % (s, (j or {}).get("message")))
+    return doc
+
+
+def make_meta(sid, username, youtube_key, rtmp_url="rtmp://a.rtmp.youtube.com/live2", mode="landscape", profile="", pool_id=None, existing=None):
     ex = existing or {}
+    m = normalize_mode(mode)
     port = ex.get("handoff_port") or (35000 + (int(hashlib.sha256(sid.encode()).hexdigest()[:6], 16) % 10000))
     secret = ex.get("handoff_secret") or secrets.token_hex(16)
-    return {
+    meta = {
         "stream_id": sid,
         "tiktok_username": username.lstrip("@").strip(),
         "youtube_stream_key": youtube_key.strip(),
         "stream_key": youtube_key.strip(),
         "rtmp_url": (rtmp_url or "rtmp://a.rtmp.youtube.com/live2").strip(),
         "status": "active",
-        "mode": "landscape",
-        "profile": profile or "1080p60",
+        "mode": m,
+        "profile": profile or ("1080x1920" if m == "portrait" else "1080p60"),
         "repo_1": "%s/%s" % (OWNER, MASTERS[0]),
         "repo_2": "%s/%s" % (OWNER, MASTERS[1]),
         "handoff_port": int(port),
         "handoff_secret": secret,
         "updated_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if m == "portrait":
+        meta["pool_id"] = pool_id or ex.get("pool_id") or "portrait-pool-1"
+    return meta
 
 
 def start_stream(meta):
-    wf = (CFG.get("workflows") or {}).get("default") or "relay.yml"
+    m = normalize_mode(meta.get("mode"))
+    if m == "portrait":
+        pool_id = meta.get("pool_id") or "portrait-pool-1"
+        ensure_pool_doc(pool_id)
+        live_pool = [r for r in active_runs() if stream_of(r) == pool_id]
+        if live_pool:
+            return "relay-portrait.yml (already running on %s#%s)" % (live_pool[0]["_repo"], live_pool[0]["id"])
+        wf = "relay-portrait.yml"
+        inputs = {
+            "stream_id": pool_id,
+            "tiktok_username": pool_id,
+            "handover_from": "",
+            "receive": "false",
+        }
+        s, j = dispatch(PRIMARY, wf, inputs)
+        if s != 204:
+            raise RuntimeError("dispatch %s/%s -> HTTP %s: %s" % (PRIMARY, wf, s, (j or {}).get("message")))
+        return "%s [%s]" % (wf, pool_id)
+
+    wf = "relay.yml"
     inputs = {
         "stream_id": meta["stream_id"],
         "tiktok_username": meta["tiktok_username"],
@@ -203,22 +288,24 @@ def start_stream(meta):
 
 
 def wait_for_run(sid, seconds=75):
+    doc, _ = vault_get(sid)
+    target = (doc.get("pool_id") if doc and normalize_mode(doc.get("mode")) == "portrait" else sid) or sid
     end = time.time() + seconds
     while time.time() < end:
         time.sleep(5)
-        for r in active_runs([PRIMARY]):
-            if stream_of(r) == sid:
+        for r in active_runs():
+            if stream_of(r) == target:
                 return r
     return None
 
 
-def stop_runs(sid, wait=90, log=print):
+def stop_runs(target_id, wait=90, log=print):
     end = time.time() + wait
     force_after = time.time() + 25
     while True:
-        live = [r for r in active_runs() if stream_of(r) == sid]
+        live = [r for r in active_runs() if stream_of(r) == target_id]
         if not live:
-            log("no active runs for " + sid)
+            log("no active runs for " + target_id)
             return True
         for r in live:
             s, _ = cancel(r["_repo"], r["id"], force=time.time() > force_after)
@@ -230,33 +317,74 @@ def stop_runs(sid, wait=90, log=print):
 
 
 def remove_stream(sid, log=print):
+    doc, _ = vault_get(sid)
     st = vault_delete(sid)
-    log("vault: " + ("deleted" if st in (200, 204) else "not found" if st == 404 else "HTTP %s" % st))
+    log("vault: " + ("deleted " + sid if st in (200, 204) else "not found" if st == 404 else "HTTP %s" % st))
+
+    if doc and not doc.get("is_pool") and normalize_mode(doc.get("mode")) == "portrait":
+        pool_id = doc.get("pool_id") or "portrait-pool-1"
+        all_docs = vault_all()
+        remaining = [
+            k for k, d in all_docs.items()
+            if not d.get("is_pool") and normalize_mode(d.get("mode")) == "portrait" and d.get("pool_id") == pool_id
+        ]
+        if remaining:
+            log("pool %s still has %d active stream(s); worker stops in ~10s without touching others" % (pool_id, len(remaining)))
+            return True
+        log("pool %s is now empty -> removing pool & stopping runner" % pool_id)
+        vault_delete(pool_id)
+        return stop_runs(pool_id, log=log)
+
     return stop_runs(sid, log=log)
 
 
 def add_stream(meta, force=False, log=print):
     sid = meta["stream_id"]
-    existing, sha = vault_get(sid)
-    live = [r for r in active_runs() if stream_of(r) == sid]
-    if (existing or live) and not force:
-        raise RuntimeError("stream %s already exists (use --force to restart it)" % sid)
-    if live:
-        stop_runs(sid, log=log)
+    all_docs = vault_all()
+    existing = all_docs.get(sid)
+    _, sha = vault_get(sid) if existing else (None, None)
+    m = normalize_mode(meta.get("mode"))
+
+    if m == "landscape":
+        live = [r for r in active_runs() if stream_of(r) == sid]
+        if (existing or live) and not force:
+            raise RuntimeError("stream %s already exists (use --force to restart it)" % sid)
+        if live:
+            stop_runs(sid, log=log)
+        full_meta = make_meta(
+            sid, meta["tiktok_username"],
+            meta.get("youtube_stream_key") or meta.get("stream_key") or "",
+            meta.get("rtmp_url"), mode="landscape", profile=meta.get("profile", "1080p60"),
+            existing=existing,
+        )
+        s, j = vault_put(sid, full_meta, sha)
+        if s not in (200, 201):
+            raise RuntimeError("vault write failed: HTTP %s %s" % (s, (j or {}).get("message")))
+        log("vault: streams/%s.json written (landscape, dedicated runner)" % sid)
+        wf = start_stream(full_meta)
+        log("dispatched %s/%s" % (PRIMARY, wf))
+        return
+
+    if existing and not force:
+        raise RuntimeError("portrait stream %s already exists in %s (use --force to update)" % (sid, existing.get("pool_id")))
+    pool_id = allocate_pool(all_docs, sid)
     full_meta = make_meta(
-        sid,
-        meta["tiktok_username"],
+        sid, meta["tiktok_username"],
         meta.get("youtube_stream_key") or meta.get("stream_key") or "",
-        meta.get("rtmp_url"),
-        meta.get("profile", "1080p60"),
-        existing=existing,
+        meta.get("rtmp_url"), mode="portrait", profile=meta.get("profile", "1080x1920"),
+        pool_id=pool_id, existing=existing,
     )
+    ensure_pool_doc(pool_id)
     s, j = vault_put(sid, full_meta, sha)
     if s not in (200, 201):
         raise RuntimeError("vault write failed: HTTP %s %s" % (s, (j or {}).get("message")))
-    log("vault: streams/%s.json written (port=%s)" % (sid, full_meta["handoff_port"]))
+    in_pool = sum(
+        1 for k, d in vault_all().items()
+        if not d.get("is_pool") and normalize_mode(d.get("mode")) == "portrait" and d.get("pool_id") == pool_id
+    )
+    log("vault: streams/%s.json written -> %s (%d/%d slots)" % (sid, pool_id, in_pool, MAX_POOL_SIZE))
     wf = start_stream(full_meta)
-    log("dispatched %s/%s" % (PRIMARY, wf))
+    log("runner: %s" % wf)
 
 
 def _age(r):
@@ -269,17 +397,21 @@ def _age(r):
 
 
 def snapshot():
-    ids = vault_list()
-    data = {sid: (vault_get(sid)[0] or {}) for sid in ids}
+    data = vault_all()
     live = {}
     for r in active_runs():
         sid = stream_of(r)
         if sid:
             live.setdefault(sid, []).append(r)
+
     rows = []
-    for sid in sorted(set(ids) | set(live)):
-        d = data.get(sid, {})
-        rs = sorted(live.get(sid, []), key=lambda r: r["id"])
+    for sid in sorted(data):
+        d = data[sid]
+        if d.get("is_pool"):
+            continue
+        m = normalize_mode(d.get("mode"))
+        runner_id = d.get("pool_id") if m == "portrait" else sid
+        rs = sorted(live.get(runner_id, []), key=lambda r: r["id"])
         if not rs:
             state = "DOWN"
         elif len(rs) > 1:
@@ -288,14 +420,31 @@ def snapshot():
             state = "RUNNING"
         else:
             state = "QUEUED"
-        if sid not in data:
-            state += " (no vault)"
+        slot = d.get("pool_id", "-") if m == "portrait" else "dedicated"
         rows.append({
             "id": sid,
             "user": d.get("tiktok_username", "?"),
-            "status": d.get("status", "-"),
+            "mode": m,
+            "pool": slot,
             "state": state,
             "where": ", ".join("%s#%s" % (r["_repo"], r["id"]) for r in rs) or "-",
             "age": _age(rs[0]) if rs else "-",
         })
+
+    known_runners = {
+        (d.get("pool_id") if normalize_mode(d.get("mode")) == "portrait" else sid)
+        for sid, d in data.items() if not d.get("is_pool")
+    }
+    for runner_id, rs in sorted(live.items()):
+        if runner_id not in known_runners:
+            rs = sorted(rs, key=lambda r: r["id"])
+            rows.append({
+                "id": runner_id,
+                "user": "-",
+                "mode": "pool",
+                "pool": runner_id,
+                "state": "RUNNING" if rs[0]["status"] == "in_progress" else "QUEUED",
+                "where": ", ".join("%s#%s" % (r["_repo"], r["id"]) for r in rs),
+                "age": _age(rs[0]),
+            })
     return rows
