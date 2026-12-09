@@ -102,25 +102,26 @@ jobs:
           "$HOME/.venv/bin/pip" install --no-cache-dir -r requirements.txt
           echo "$HOME/.venv/bin" >> "$GITHUB_PATH"
 
-      - name: تشغيل بروكسي WARP السحابي لتخطي حظر TikTok IP
+      - name: تشغيل بروكسي WARP الدائم (بدون Rate-Limit)
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          VAULT_REPO: ${{ secrets.VAULT_REPO }}
         run: |
           set -e
-          curl -fsSL https://github.com/ViRb3/wgcf/releases/download/v2.2.22/wgcf_2.2.22_linux_amd64 -o /usr/local/bin/wgcf
           curl -fsSL https://github.com/whyvl/wireproxy/releases/download/v1.0.9/wireproxy_linux_amd64.tar.gz | tar -xz -C /usr/local/bin wireproxy
-          chmod +x /usr/local/bin/wgcf /usr/local/bin/wireproxy
-          mkdir -p /tmp/warp && cd /tmp/warp
-          wgcf register --accept-tos >/dev/null 2>&1 || true
-          wgcf generate >/dev/null 2>&1
-          cat wgcf-profile.conf > /tmp/warp/wp.conf
-          printf "\n[Socks5]\nBindAddress = 127.0.0.1:40000\n" >> /tmp/warp/wp.conf
+          chmod +x /usr/local/bin/wireproxy
+          mkdir -p /tmp/warp
+          curl -sf --retry 3 --retry-delay 2             -H "Authorization: Bearer $GH_PAT"             -H "Accept: application/vnd.github+json"             "https://api.github.com/repos/$VAULT_REPO/contents/config/warp.conf"             | jq -r '.content' | tr -d '\n' | base64 -d > /tmp/warp/wp.conf
           nohup wireproxy -c /tmp/warp/wp.conf >/tmp/wireproxy.log 2>&1 &
           for i in $(seq 1 15); do
             if curl -s --socks5-hostname 127.0.0.1:40000 https://www.tiktok.com/ -I --max-time 4 >/dev/null 2>&1; then
-              echo "✅ WARP SOCKS5 Proxy جاهز على 127.0.0.1:40000"
+              echo "✅ WARP SOCKS5 Proxy الدائم جاهز على 127.0.0.1:40000"
               break
             fi
             sleep 1
           done
+
 
       - name: Connect Tailscale
         if: steps.guard.outputs.skip != 'true'
