@@ -310,9 +310,6 @@ def pipe_streamlink_to_ffmpeg(sl_fd, ff_stdin, stop_evt, closed_evt):
 # ───────────────────────────── Streamlink Session + سحب مباشر بدون كوكيز ─────────────────────────────
 def make_sl_session(extra_args=""):
     session = streamlink.Streamlink()
-    env_proxy = os.environ.get("ALL_PROXY") or os.environ.get("HTTPS_PROXY")
-    if env_proxy:
-        session.set_option("http-proxy", env_proxy)
     try:
         session.set_option("stream-timeout", 15)
         session.set_option("http-timeout", 10)
@@ -1152,14 +1149,14 @@ class SourceFeeder(threading.Thread):
                     resp.raise_for_status()
                     resp.raw.decode_content = True
                     sl_fd = resp.raw
-                pre = ["-threads", str(cfg.src_threads), "-f", "flv", "-i", "pipe:0"]
+                pre = ["-threads", str(cfg.src_threads), "-i", "pipe:0"]
                 stdin = subprocess.PIPE
             else:  # ytdlp
                 yt_cmd = resolve_ytdlp_cmd(cfg)
                 pull_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                              start_new_session=True)
                 pump_lines(pull_proc.stderr, "yt-dlp")
-                pre = ["-threads", str(cfg.src_threads), "-f", "flv", "-i", "pipe:0"]
+                pre = ["-threads", str(cfg.src_threads), "-i", "pipe:0"]
                 stdin = pull_proc.stdout
 
             cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
