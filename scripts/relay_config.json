@@ -1,0 +1,12 @@
+{
+  "owner": "abdsdeabd123a-hub",
+  "vault": "relay-vault",
+  "masters": [
+    "master-1",
+    "master-2"
+  ],
+  "primary": "master-1",
+  "workflows": {
+    "default": "relay.yml"
+  }
+}
