@@ -90,6 +90,12 @@ def log(msg: str) -> None:
 
 def make_session() -> streamlink.Streamlink:
     session = streamlink.Streamlink()
+    proxy_url = os.environ.get("TIKTOK_PROXY", "socks5h://127.0.0.1:40000").strip()
+    if proxy_url:
+        try:
+            session.set_option("http-proxy", proxy_url)
+        except Exception:
+            pass
     try:
         session.set_option("stream-timeout", 15)
         session.set_option("http-timeout", 10)
