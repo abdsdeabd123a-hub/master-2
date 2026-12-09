@@ -90,7 +90,7 @@ def log(msg: str) -> None:
 
 def make_session() -> streamlink.Streamlink:
     session = streamlink.Streamlink()
-    proxy_url = os.environ.get("TIKTOK_PROXY", "socks5h://127.0.0.1:40000").strip()
+    proxy_url = os.environ.get("TIKTOK_PROXY", "").strip()
     if proxy_url:
         try:
             session.set_option("http-proxy", proxy_url)
@@ -368,7 +368,7 @@ class PortraitRelay:
             if self.proc is not None:
                 return
             log(f"@{self.user} Starting persistent portrait FFmpeg/RTMP pipeline...")
-            ef = open("/tmp/portrait_pipeline_err.log", "w", encoding="utf-8")
+            ef = open(f"/tmp/portrait_pipeline_err_{self.user}.log", "w", encoding="utf-8")
             try:
                 self.proc = subprocess.Popen(
                     build_persistent_pipeline(self.target, self.needs_reencode),
