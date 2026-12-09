@@ -8,6 +8,9 @@ import asyncio
 import gc
 import json
 import os
+if os.environ.get('ALL_PROXY'):
+    os.environ.setdefault('HTTPS_PROXY', os.environ['ALL_PROXY'])
+    os.environ.setdefault('HTTP_PROXY', os.environ['ALL_PROXY'])
 import queue
 import re
 import shlex

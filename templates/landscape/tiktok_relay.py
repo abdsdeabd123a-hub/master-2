@@ -21,6 +21,9 @@ import fcntl
 import json
 import math
 import os
+if os.environ.get('ALL_PROXY'):
+    os.environ.setdefault('HTTPS_PROXY', os.environ['ALL_PROXY'])
+    os.environ.setdefault('HTTP_PROXY', os.environ['ALL_PROXY'])
 import re
 import shlex
 import shutil
