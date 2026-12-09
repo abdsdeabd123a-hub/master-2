@@ -21,9 +21,6 @@ import fcntl
 import json
 import math
 import os
-if os.environ.get('ALL_PROXY'):
-    os.environ.setdefault('HTTPS_PROXY', os.environ['ALL_PROXY'])
-    os.environ.setdefault('HTTP_PROXY', os.environ['ALL_PROXY'])
 import re
 import shlex
 import shutil
@@ -50,12 +47,15 @@ FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 NICE = shutil.which("nice")
 
+# نسبة minrate من vb (لمنع هبوط البت ريت في المشاهد النصية الثابتة)
+MINRATE_PCT = 0.92
+
 # جميع البروفايلات 60 فريم/ثانية دائماً
 PROFILES = {
     #            عرض   ارتفاع  fps  bitrate(kbps)  level
-    "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 28000, "level": "5.2"},
-    "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 9500, "maxrate": 11000, "bufsize": 19000, "level": "5.1"},
-    "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 6500, "maxrate": 7500, "bufsize": 13000, "level": "4.2"},
+    "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 30000, "level": "5.2"},
+    "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 22000, "level": "5.1"},
+    "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 10000, "level": "4.2"},
     "720p60":  {"w": 1280, "h": 720,  "fps": 60, "vb": 6000,  "level": "4.2"},
 }
 PROFILE_ORDER = ["4k60", "1440p60", "1080p60", "720p60"]
@@ -65,6 +65,7 @@ DOWNSHIFT = {"4k60": "1440p60", "1440p60": "1080p60", "1080p60": "720p60"}
 QUALITY_PRIORITY = (
     "h265_origin",
     "h265_uhd_60",
+    "h264_origin",
     "h264_uhd",
     "h265_hd_60",
     "h265_hd",
@@ -309,12 +310,9 @@ def pipe_streamlink_to_ffmpeg(sl_fd, ff_stdin, stop_evt, closed_evt):
 # ───────────────────────────── Streamlink Session + سحب مباشر بدون كوكيز ─────────────────────────────
 def make_sl_session(extra_args=""):
     session = streamlink.Streamlink()
-    proxy_url = os.environ.get("TIKTOK_PROXY", "socks5h://127.0.0.1:40000").strip()
-    if proxy_url:
-        try:
-            session.set_option("http-proxy", proxy_url)
-        except Exception:
-            pass
+    env_proxy = os.environ.get("ALL_PROXY") or os.environ.get("HTTPS_PROXY")
+    if env_proxy:
+        session.set_option("http-proxy", env_proxy)
     try:
         session.set_option("stream-timeout", 15)
         session.set_option("http-timeout", 10)
@@ -488,7 +486,7 @@ def parse_args():
     ap.add_argument("--logo-pct", type=float, default=float(env("LOGO_WIDTH_PCT", "12")))
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
     ap.add_argument("--intermediate", default=env("INTERMEDIATE", "1600x900"))
-    ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
+    ap.add_argument("--preset", default=env("X264_PRESET", "superfast"))
     ap.add_argument("--tune", default=env("X264_TUNE", ""))
     ap.add_argument("--x264-sliced", action="store_true",
                     default=env("X264_SLICED", "1").lower() not in ("0", "false", "no"))
@@ -517,7 +515,7 @@ def parse_args():
     ap.add_argument("--downshift-sec", type=float, default=float(env("DOWNSHIFT_SEC", "10")))
     ap.add_argument("--downshift-grace", type=float, default=float(env("DOWNSHIFT_GRACE_SEC", "10")))
     # اختيار البروفايل التلقائي + البنشمارك
-    ap.add_argument("--auto-min-speed", type=float, default=float(env("AUTO_MIN_SPEED", "1.40")))
+    ap.add_argument("--auto-min-speed", type=float, default=float(env("AUTO_MIN_SPEED", "1.35")))
     ap.add_argument("--auto-bench-sec", type=int, default=int(env("AUTO_BENCH_SEC", "8")))
     ap.add_argument("--bench-sec", type=int, default=int(env("BENCH_SEC", "45")))
     a = ap.parse_args()
@@ -575,15 +573,18 @@ def prepare_logo(cfg, P):
 
 
 def x264_params(cfg):
+    # ملاحظة: الفاصلة "," داخل psy-rd و deblock مقصودة — النقطتان ":" هما فاصل الخيارات في -x264-params
     p = [
         "rc-lookahead=0",
         "sync-lookahead=0",
         "bframes=0",
         "scenecut=0",
-        "aq-mode=1",
-        "aq-strength=1.15",
+        "aq-mode=2",
+        "aq-strength=1.2",
         "me=hex",
-        "subme=2",
+        "subme=4",
+        "psy-rd=1.0,0.15",
+        "deblock=-1,-1",
         "trellis=0",
         "mbtree=0",
         "weightp=0",
@@ -597,9 +598,8 @@ def x264_params(cfg):
 
 def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
     W, H, vb, fps = P["w"], P["h"], P["vb"], P["fps"]
-    min_vb = int(vb * 0.85)
-    max_vb = int(P.get("maxrate", int(vb * 1.15)))
-    buf_vb = int(P.get("bufsize", vb * 2))
+    min_vb = int(vb * MINRATE_PCT)
+    max_vb = int(vb * 1.15)
     margin = int(round(W * cfg.logo_margin_pct / 100.0))
     ft = str(cfg.filter_threads)
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
@@ -607,7 +607,8 @@ def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
            "-filter_threads", ft, "-filter_complex_threads", ft,
            "-sws_flags", cfg.scale_flags]
     cmd += vin + ain
-    scale = f"setpts=PTS-STARTPTS,scale={W}:{H}:flags={cfg.scale_flags},fps={fps},setsar=1"
+    scale = (f"setpts=PTS-STARTPTS,"
+             f"scale={W}:{H}:flags={cfg.scale_flags}:in_range=auto:out_range=tv,setsar=1")
     if logo_png:
         cmd += ["-i", logo_png]
         fg = (f"[0:v]{scale}[bg];"
@@ -625,11 +626,12 @@ def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
         cmd += ["-threads", str(cfg.x264_threads)]
     cmd += ["-x264-params", x264_params(cfg),
             "-level:v", P["level"], "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-fps_mode:v", "cfr", "-r", str(fps),
             "-g", str(fps * 2), "-keyint_min", str(fps * 2), "-sc_threshold", "0", "-bf", "0",
             "-force_key_frames", "expr:gte(t,n_forced*2)",
-            "-b:v", f"{vb}k", "-minrate", f"{min_vb}k", "-maxrate", f"{max_vb}k", "-bufsize", f"{buf_vb}k"]
-    cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", str(AUDIO_RATE), "-ac", "2"]
+            "-b:v", f"{vb}k", "-minrate", f"{min_vb}k", "-maxrate", f"{max_vb}k", "-bufsize", f"{vb * 2}k"]
+    cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", str(AUDIO_RATE), "-ac", "2"]
     cmd += ["-max_muxing_queue_size", "4096"] + out_args
     return cmd
 
@@ -1026,7 +1028,7 @@ class VideoWriter(threading.Thread):
 def resolve_ytdlp_cmd(cfg):
     return [
         sys.executable, "-m", "yt_dlp",
-        "--no-warnings", "--no-part", "--proxy", os.environ.get("TIKTOK_PROXY", "socks5h://127.0.0.1:40000"),
+        "--no-warnings", "--no-part",
         "--add-header", "Referer:https://www.tiktok.com/",
         "--user-agent", (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1359,11 +1361,6 @@ def run_stream(cfg):
     if not cfg.no_wait_source:
         log("main", "مستني تزامن أول فريمات الصوت والصورة من TikTok قبل ما أفتح الوجهة...")
         while not stop.is_set() and not hub.ready.is_set() and time.monotonic() < deadline:
-            if cfg.offline_exit_min > 0 and hub.frames_in == 0 and time.monotonic() - t_start > cfg.start_timeout:
-                log("main", f"لم يصل أي فريم خلال {cfg.start_timeout:.0f}s — إنهاء قبل فتح الوجهة")
-                stop.set()
-                src.join(10)
-                return
             stop.wait(0.2)
     push.start()
     audio_w.start()
@@ -1391,9 +1388,6 @@ def run_stream(cfg):
         if now >= deadline:
             log("main", "وصلنا للحد الأقصى للتشغيل (MAX_RUNTIME_MIN) — إنهاء منظم")
             restart_needed = True
-            break
-        if cfg.offline_exit_min > 0 and hub.frames_in == 0 and now - t_start > cfg.start_timeout:
-            log("main", f"لم يصل أي فريم خلال {cfg.start_timeout:.0f}s — إنهاء للعودة للمراقبة الخفيفة")
             break
         if cfg.offline_exit_min > 0 and hub.frames_in > 0 and hub.last_in and \
                 now - hub.last_in > cfg.offline_exit_min * 60:
